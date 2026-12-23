@@ -344,6 +344,93 @@ test('streams actual DSH incremental events, deduplicates accepted prompts and r
   } finally { await f.adapter.close() }
 })
 
+test('streams tool calls with their arguments and preserves them in event replay', async () => {
+  const f = fixture()
+  try {
+    const session = { session_id: 'web-id' }
+    const snapshot = await f.rpc('session.resume', session)
+    const { stream } = f.streams[0]
+    const args = { command: 'printf HERMES_TOOL_TEST', timeout: 10 }
+    stream.push(event(5, 'turn/start', { turn: 2 }))
+    stream.push(event(6, 'tool/call', { turn: 2, step: 1, callId: 'call-bash', name: 'bash', arguments: JSON.stringify(args) }))
+    stream.push(event(7, 'tool/result', { turn: 2, step: 1, message: {
+      id: 'result-bash', role: 'tool', source: { kind: 'tool', callId: 'call-bash' }, toolCallId: 'call-bash',
+      content: [{ type: 'text', text: 'HERMES_TOOL_TEST' }],
+    } }, 'append'))
+    await until(() => f.emitted.some(frame => frame.type === 'tool.complete'))
+    const [start, complete] = f.emitted.filter(frame => ['tool.start', 'tool.complete'].includes(frame.type))
+    assert.equal(start.payload.tool_id, 'call-bash')
+    assert.equal(start.payload.name, 'bash')
+    assert.deepEqual(start.payload.args, args)
+    assert.deepEqual(complete.payload.args, args)
+    assert.equal(complete.payload.result_text, 'HERMES_TOOL_TEST')
+    const replay = await f.rpc('session.events.since', { ...session, last_sequence: start.seq - 1, replay_epoch: snapshot.replay_epoch })
+    assert.ok(replay.events.includes(start))
+    assert.ok(replay.events.includes(complete))
+  } finally { await f.adapter.close() }
+})
+
+test('reattaches to a running tool with its original arguments until the result arrives', async () => {
+  const raw = '{ "command": '
+  const result = { id: 'tool-error', role: 'tool', source: { kind: 'tool', callId: 'call-running' },
+    toolCallId: 'call-running', isError: true, content: [{ type: 'text', text: 'Invalid arguments' }] }
+  const f = fixture([
+    event(5, 'turn/start', { turn: 2 }),
+    event(6, 'tool/call', { turn: 2, step: 1, callId: 'call-running', name: 'bash', arguments: raw }),
+  ])
+  try {
+    const snapshot = await f.rpc('session.resume', { session_id: 'web-id' })
+    assert.equal(snapshot.running, true)
+    await until(() => f.emitted.some(frame => frame.type === 'tool.start'))
+    const start = f.emitted.find(frame => frame.type === 'tool.start')
+    assert.deepEqual(start.payload, { tool_id: 'call-running', name: 'bash', args: { arguments: raw } })
+    const { stream } = f.streams[0]
+    stream.push(event(7, 'tool/result', { message: result }, { op: 'replace', startSeq: 5, endSeq: 5 }))
+    stream.push(event(8, 'tool/result', { message: result }, 'append'))
+    await until(() => f.emitted.some(frame => frame.type === 'tool.complete'))
+    const results = f.emitted.filter(frame => frame.type === 'tool.complete')
+    assert.equal(results.length, 1)
+    assert.deepEqual(results[0].payload.args, start.payload.args)
+    assert.equal(results[0].payload.result_text, 'Invalid arguments')
+  } finally { await f.adapter.close() }
+})
+
+test('restores a single tool card with arguments in REST pages and canonical history', async () => {
+  const args = { command: 'printf HISTORICAL_TOOL' }
+  const result = { id: 'result-bash', role: 'tool', source: { kind: 'tool', callId: 'call-bash' },
+    toolCallId: 'call-bash', content: [{ type: 'text', text: 'HISTORICAL_TOOL' }] }
+  const entry = event(7, 'tool/result', { turn: 2, step: 1, message: result }, 'append')
+  entry.event.sourceEventSeqs = [5]
+  const f = fixture([
+    event(5, 'tool/call', { turn: 2, step: 1, callId: 'call-bash', name: 'bash', arguments: JSON.stringify(args) }),
+    assistant(6, 'Earlier step'), entry,
+    event(8, 'tool/result', { turn: 2, step: 1, message: { ...result, id: 'replacement-result' } }, { op: 'replace', startSeq: 7, endSeq: 7 }),
+    assistant(9, 'Done'),
+  ])
+  try {
+    const path = '/api/sessions/web-id/messages'
+    const latest = await f.http(path, { limit: '2' })
+    assert.deepEqual(latest.messages.map(row => row.id), [8, 10])
+    const [tool] = latest.messages
+    assert.equal(tool.role, 'tool')
+    assert.equal(tool.tool_call_id, 'call-bash')
+    assert.equal(tool.tool_name, 'bash')
+    assert.deepEqual(tool.tool_calls, [{ id: 'call-bash', type: 'function', function: { name: 'bash', arguments: args } }])
+    assert.equal(tool.content, 'HISTORICAL_TOOL')
+    assert.ok(f.calls.some(([method, { request }]) => method === 'events' && request.beforeSeq === 6))
+    const previous = await f.http(path, { limit: '2', offset: '1' })
+    assert.deepEqual(previous.messages.map(row => row.id), [7, 8])
+    assert.deepEqual(previous.messages[1], tool)
+    const session = { session_id: 'web-id' }
+    const snapshot = await f.rpc('session.resume', { ...session, display_projection: true })
+    const expected = { role: 'tool', row_id: 8, timestamp: 1.007, name: 'bash', args,
+      tool_call_id: 'call-bash', content: 'HISTORICAL_TOOL' }
+    for (const rows of [snapshot.messages, snapshot.display_messages, (await f.rpc('session.history', { ...session, limit: 2 })).messages]) {
+      assert.deepEqual(rows.filter(row => row.role === 'tool'), [expected])
+    }
+  } finally { await f.adapter.close() }
+})
+
 test('resume and REST read a bounded recent window and honor omitted history flags', async () => {
   const history = Array.from({length: 600}, (_, index) => index % 2 ? assistant(index + 5, `reply ${index}`) : user(index + 5, `prompt ${index}`))
   const f = fixture(history)

@@ -5,6 +5,8 @@ import { SESSION_RESUME_METHODS } from './routes.mjs'
 const PAGE_SIZE = 100
 const MAX_PAGES = 512
 const REPLAY_LIMIT = 512
+const TOOL_TEXT_LIMIT = 8_192
+const TOOL_SOURCE_SEQ = Symbol('tool source sequence')
 const EXECUTION_GENERATION = 1
 const RECEIPT_LIMIT = 4096
 const ARCHIVE_FIELDS = new Set(['archived', 'profile', 'request_id', 'expected_revision', 'expected_generation'])
@@ -54,11 +56,37 @@ function textOf(content, type = 'text') {
   return Array.isArray(content) ? content.filter(block => block?.type === type && typeof block.text === 'string').map(block => block.text).join('') : ''
 }
 
+function toolText(text) {
+  return text.length <= TOOL_TEXT_LIMIT ? text : `${text.slice(0, TOOL_TEXT_LIMIT)}…`
+}
+
+function toolCall(data, time) {
+  const { callId, name, arguments: raw } = data
+  if (typeof callId !== 'string' || !callId || typeof name !== 'string' || !name) return undefined
+  let args = {}
+  if (typeof raw === 'string' && raw.trim()) {
+    args = { arguments: toolText(raw) }
+    if (raw.length <= TOOL_TEXT_LIMIT) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed
+      } catch { /* retain the original arguments when parsing fails */ }
+    }
+  }
+  // The APK uses args_text as its provisional output if preview is absent.
+  return { payload: { tool_id: callId, name, args }, time }
+}
+
+function toolResultText(message) {
+  const text = textOf(message?.content)
+  if (text) return toolText(text)
+  return message?.content?.some(block => ['image', 'file'].includes(block.type)) ? '[Attachment]' : ''
+}
+
 function reasoningOf(message) {
   return message.role === 'assistant' ? textOf(message.content, 'reasoning') : ''
 }
 
-// Only display human prompts and assistant output from the committed conversation history.
 // Injections, hidden system/developer context, and replacement summaries are model-facing records.
 function visibleMessage(event) {
   if (event.surfaceOp && event.surfaceOp !== 'append') return undefined
@@ -67,31 +95,56 @@ function visibleMessage(event) {
   return undefined
 }
 
+function applyToolCall(row, event) {
+  const call = toolCall(event.data, event.time)?.payload
+  if (!call) return
+  row.tool_name = call.name
+  // Hermes extracts calls from tool_calls on every REST row, including results.
+  row.tool_calls = [{ id: call.tool_id, type: 'function', function: { name: call.name, arguments: call.args } }]
+}
+
 function historyRows(records, sessionId, seen = new Set()) {
+  const calls = new Map()
+  for (const { event } of records) {
+    if (event.type === 'tool/call') calls.set(event.data.callId, event)
+  }
   const rows = []
   for (const { event } of records) {
-    const message = visibleMessage(event)
+    const callId = event.type === 'tool/result' && (!event.surfaceOp || event.surfaceOp === 'append')
+      ? event.data.message?.source?.callId : undefined
+    const tool = typeof callId === 'string' && callId.length > 0
+    const message = tool ? event.data.message : visibleMessage(event)
     if (!message || seen.has(message.id)) continue
     seen.add(message.id)
-    const text = textOf(message.content)
+    const text = tool ? toolResultText(message) : textOf(message.content)
     const reasoning = reasoningOf(message)
     const hasOtherContent = message.content?.some(block => ['image', 'file'].includes(block.type))
-    if (!text && !reasoning && !hasOtherContent) continue
-    // APK REST display rows use integral row IDs; event sequence is stable within the DSH Session.
-    rows.push({ id: event.seq + 1, session_id: sessionId, role: message.role,
+    if (!tool && !text && !reasoning && !hasOtherContent) continue
+    // The result anchors a single tool card, with stable IDs across history pages.
+    const row = { id: event.seq + 1, session_id: sessionId, role: message.role,
       content: text || (hasOtherContent ? '[Attachment]' : ''), timestamp: seconds(event.time), message_uid: message.id,
       active: 1, compacted: 0, observed: 1, api_content: null, codex_message_items: null,
       codex_reasoning_items: null, display_metadata: null, effect_disposition: null,
       finish_reason: null, platform_message_id: null, reasoning: null, reasoning_content: reasoning || null,
-      reasoning_details: null, token_count: null, tool_call_id: null, tool_calls: null, tool_name: null })
+      reasoning_details: null, token_count: null, tool_call_id: tool ? callId : null, tool_calls: null, tool_name: null }
+    if (tool) {
+      const call = calls.get(callId)
+      if (call && call.seq < event.seq) applyToolCall(row, call)
+      else row[TOOL_SOURCE_SEQ] = event.sourceEventSeqs?.find(seq => Number.isSafeInteger(seq) && seq >= 0 && seq < event.seq)
+    }
+    rows.push(row)
   }
   return rows
 }
 
 function canonicalMessages(rows) {
   // iyg.java describes the CanonicalSnapshot message shape (distinct from REST display rows).
-  return rows.map(row => ({ role: row.role, text: row.content, row_id: row.id, timestamp: row.timestamp,
-    ...(row.reasoning_content ? { reasoning: row.reasoning_content } : {}) }))
+  return rows.map(row => {
+    const common = { role: row.role, row_id: row.id, timestamp: row.timestamp }
+    if (row.role === 'tool') return { ...common, name: row.tool_name ?? 'tool',
+      args: row.tool_calls?.[0].function.arguments ?? {}, tool_call_id: row.tool_call_id, content: row.content }
+    return { ...common, text: row.content, ...(row.reasoning_content ? { reasoning: row.reasoning_content } : {}) }
+  })
 }
 
 function visibleSession(row) {
@@ -459,6 +512,24 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     }
   }
 
+  async function fillToolCalls(rows, sessionId, signal) {
+    for (const row of rows) {
+      if (row.role !== 'tool' || row.tool_calls) continue
+      const source = row[TOOL_SOURCE_SEQ]
+      delete row[TOOL_SOURCE_SEQ]
+      // Current DSH stores the exact call sequence on the result. Older logs
+      // can still match by call ID in the preceding history window.
+      const beforeSeq = source === undefined ? row.id - 1 : source + 1
+      if (beforeSeq <= 0) continue
+      const page = await call('events', {
+        address: address(sessionId), beforeSeq, maxMessages: source === undefined ? PAGE_SIZE : 1,
+      }, signal)
+      const record = page.records.findLast(({ event }) => event.type === 'tool/call' && event.data.callId === row.tool_call_id)
+      if (record) applyToolCall(row, record.event)
+    }
+    return rows
+  }
+
   async function messageWindow(sessionId, signal, { limit, offset, order }) {
     const oldest = order === 'oldest' || order === 'asc'
     const maxMessages = Math.min(500, Math.max(1, offset >= 500 ? 500 : offset + limit))
@@ -469,7 +540,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
       // The history endpoint only pages backward. A fixed cut and an exclusive
       // absolute event boundary let us walk early windows without reading the tail.
       const opening = await call('events', { address: address(sessionId), maxMessages }, signal)
-      if (!opening.hasMore) return historyRows(opening.records, sessionId).slice(offset, offset + limit)
+      if (!opening.hasMore) return fillToolCalls(historyRows(opening.records, sessionId).slice(offset, offset + limit), sessionId, signal)
       const step = 500
       for (let start = 0, pages = 0; start <= opening.cursor && rows.length < limit; start += step, pages++) {
         signal?.throwIfAborted()
@@ -485,16 +556,17 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
           if (rows.length === limit) break
         }
       }
-      return rows
+      return fillToolCalls(rows, sessionId, signal)
     }
     for await (const page of historyPages(sessionId, signal, maxMessages)) {
       for (const row of historyRows(page.records, sessionId, seen).reverse()) {
         if (skipped < offset) skipped++
         else rows.push(row)
-        if (rows.length === limit) return order === 'latest' ? rows.reverse() : rows
+        if (rows.length === limit) break
       }
+      if (rows.length === limit) break
     }
-    return order === 'latest' ? rows.reverse() : rows
+    return fillToolCalls(order === 'latest' ? rows.reverse() : rows, sessionId, signal)
   }
 
   function stop(subscription) {
@@ -630,16 +702,22 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
         subscription.attemptReasoning = ''
         subscription.attemptId = undefined
         break
-      case 'tool/call':
-        subscription.toolNames.set(data.callId, data.name)
-        publish(subscription, 'tool.start', { tool_id: data.callId, name: data.name })
+      case 'tool/call': {
+        const tool = toolCall(data, event.time)
+        if (tool) {
+          subscription.toolCalls.set(data.callId, tool)
+          publish(subscription, 'tool.start', tool.payload)
+        }
         break
+      }
       case 'tool/result': {
+        if (event.surfaceOp && event.surfaceOp !== 'append') break
         const callId = data.message?.source?.callId
-        const name = subscription.toolNames.get(callId)
-        if (name) {
-          publish(subscription, 'tool.complete', { tool_id: callId, name })
-          subscription.toolNames.delete(callId)
+        const tool = subscription.toolCalls.get(callId)
+        if (tool) {
+          publish(subscription, 'tool.complete', { ...tool.payload, result_text: toolResultText(data.message),
+            duration_s: seconds(Math.max(0, event.time - tool.time)) })
+          subscription.toolCalls.delete(callId)
         }
         break
       }
@@ -670,7 +748,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
         subscription.attemptText = ''
         subscription.attemptReasoning = ''
         subscription.attemptId = undefined
-        subscription.toolNames.clear()
+        subscription.toolCalls.clear()
         changed(subscription)
         break
     }
@@ -744,6 +822,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
         }
         subscription.nextChunkIndex = attempt.nextIndex
       }
+      for (const tool of subscription.toolCalls.values()) publish(subscription, 'tool.start', tool.payload)
       while (!subscription.signal.aborted) {
         const { value, done } = await iterator.next()
         if (done) break
@@ -803,8 +882,12 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
           }
         } else if (event.type === 'user/message' && visibleMessage(event) && data.source?.rpcId) {
           observeAdmission(subscription, data.source.rpcId, 'started', event.seq)
-        } else if (event.type === 'tool/call') subscription.toolNames.set(data.callId, data.name)
-        else if (event.type === 'tool/result') subscription.toolNames.delete(data.message?.source?.callId)
+        } else if (event.type === 'tool/call') {
+          const tool = toolCall(data, event.time)
+          if (tool) subscription.toolCalls.set(data.callId, tool)
+        } else if (event.type === 'tool/result' && (!event.surfaceOp || event.surfaceOp === 'append')) {
+          subscription.toolCalls.delete(data.message?.source?.callId)
+        }
       }
     }
     return true
@@ -835,7 +918,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     const subscription = { key, connection, profile, sessionId, controller,
       signal: AbortSignal.any([controller.signal, connection.signal]), epoch: randomUUID(), id: randomUUID(),
       seq: 0, replay: [], cursor: -1, started: false,
-      attemptText: '', turnText: '', attemptReasoning: '', turnReasoning: '', toolNames: new Map(),
+      attemptText: '', turnText: '', attemptReasoning: '', turnReasoning: '', toolCalls: new Map(),
       admissions: new Map(), activeInputs: new Set() }
     subscription.abort = () => stop(subscription)
     connection.signal.addEventListener('abort', subscription.abort, { once: true })
@@ -860,7 +943,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
       // The authority bridge always parses `messages` (yp0.c/ari.r). Its lazy
       // resume sets omit_messages=false; explicit omission and deferred reads
       // still use the same canonical envelope and the APK's REST history path.
-      const messages = omitted ? [] : canonicalMessages(rows.slice(-PAGE_SIZE))
+      const messages = omitted ? [] : canonicalMessages(await fillToolCalls(rows.slice(-PAGE_SIZE), sessionId, subscription.signal))
       const running = await openingTurn(subscription, snapshot, state)
       const queue = state.cursor === snapshot.cursor ? state.queue ?? [] : []
       for (const item of queue) observeAdmission(subscription, item.rpcId, 'queued', snapshot.cursor)

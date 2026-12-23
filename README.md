@@ -184,6 +184,7 @@ devices:
 
 - **Bot Chat**：首页点击 Agent 进入该 Profile 的固定快捷会话，历史保留在 DSH。
 - **Thinking**：进入聊天的 **Session Settings → Show in this chat → Thinking**，显示模型实际返回的思考内容。
+- **Tool calls**：在 **Session Settings → Show in this chat** 开启，在实时对话和历史中点击工具卡查看参数及文本输出。完成轮次折叠时，先展开该轮。
 - **Execution**：查看 DSH 当前任务清单与工具执行信息，断开重连时恢复任务状态。
 - **模型设置**：聊天中的模型选择仅影响该会话；**Settings → Agents → Model** 单独管理 Profile 默认模型。
 - **斜杠命令**：输入 `/` 查看当前会话可用的 DSH 原生命令与 Skills，选择或补全参数。
