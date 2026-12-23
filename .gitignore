@@ -4,12 +4,12 @@ node_modules/
 *.tgz
 *.log
 
-# Hermes APKs and extracted analysis kept locally
+# Large binaries and local artifacts not distributed with the source
 /hermes-agent-apk/
 *.apk
 *.xapk
 
-# Local credentials
+# Local-only configuration and key material
 .env
 .env.*
 !.env.example
