@@ -120,6 +120,49 @@ function request(router, device, path, query, method = 'GET', body) {
   return router.http({ device, method, path, query: new URLSearchParams(query), body })
 }
 
+test('relays archive snapshots and PATCHes to the exact session owner and preserves conflict details', async (t) => {
+  const personal = await privateFixture(t, 'personal', 'personal-test', {
+    configureLocal(local) {
+      const http = local.http
+      local.http = args => {
+        if (args.path === '/api/sessions/shared-id/mutation-snapshot') {
+          return { exists: true, session_id: 'shared-id', runtime_generation: 1, runtime_revision: 12 }
+        }
+        if (args.path === '/api/sessions/shared-id' && args.method === 'PATCH') {
+          assert.match(args.device.id, /^relay:/)
+          assert.deepEqual(args.device.workspaceIds, ['work'])
+          assert.equal(args.body.profile, 'personal')
+          if (args.body.expected_revision !== 12) {
+            throw Object.assign(new Error('revision_conflict'), { status: 409, httpDetail: 'revision_conflict' })
+          }
+          return { ok: true, archived: args.body.archived, session_id: 'shared-id', revision: 12 }
+        }
+        return http(args)
+      }
+    },
+  })
+  const router = createProfileRouter({
+    profiles: { office, private: { ...personal.config, upstreamProfile: 'personal' } }, defaultProfile: 'office', local: representativeLocal([]),
+    resolveCredential: () => personal.relayToken,
+  })
+  t.after(() => router.close())
+  const device = { id: 'phone', workspaceAccess: { private: ['work'] } }
+  const { sessions: [row] } = await request(router, device, '/api/sessions', { profile: 'private' })
+  const path = `/api/sessions/${row.id}`
+  assert.deepEqual(await request(router, device, `${path}/mutation-snapshot`), {
+    exists: true, session_id: row.id, runtime_generation: 1, runtime_revision: 12,
+  })
+  const patch = body => request(router, device, path, {}, 'PATCH', { profile: 'private', ...body })
+  assert.deepEqual(await patch({ archived: true, expected_revision: 12, request_id: 'archive-android' }), {
+    ok: true, archived: true, session_id: row.id, revision: 12,
+  })
+  await assert.rejects(patch({ archived: false, expected_revision: 11, request_id: 'restore-android' }), {
+    status: 409, message: 'revision_conflict', httpDetail: 'revision_conflict',
+  })
+  await assert.rejects(patch({ archived: true, profile: 'office' }), { status: 403 })
+  assert.equal(await patch({ title: 'Unrelated metadata' }), undefined)
+})
+
 test('returns actual APK profile DTOs and tracks selection separately per authorized device', async (t) => {
   const personal = await privateFixture(t, 'personal', 'personal-test')
   const calls = []

@@ -698,7 +698,8 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
     const isDefaultProfile = profile.id === defaultProfile
     const scoped = scopedDevice(device, profile)
     if (profile.backend === 'local') return local.http({ ...args, device: scoped, profile: profile.id, isDefaultProfile, query, body, path: outgoingPath, signal })
-    if (!(REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET'))) return undefined
+    const archiveWrite = method === 'PATCH' && sessionPath && !sessionPath[3] && isRecord(body) && Object.hasOwn(body, 'archived')
+    if (!(REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET') || archiveWrite)) return undefined
     const operation = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT)])
     const authorization = await verifyBackend(profile, resolveCredential, operation, scoped, modelWrite)
     const url = new URL(outgoingPath, profile.endpoint)
@@ -711,6 +712,14 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
       ...(hasBody && { body: JSON.stringify(requestBody) }),
     })
     if (!response.ok) {
+      if (archiveWrite && response.status === 409) {
+        const data = await readResponse(response).catch(() => { operation.throwIfAborted() })
+        const detail = data?.detail ?? data?.error
+        if (['revision_conflict', 'stale_generation', 'session_busy'].includes(detail)) {
+          throw Object.assign(routeError(detail, 409), { httpDetail: detail })
+        }
+        throw routeError('Profile backend rejected the request', 409)
+      }
       await response.body?.cancel()
       if (response.status === 404) return undefined
       if (response.status === 401 || response.status === 403) throw forbidden()

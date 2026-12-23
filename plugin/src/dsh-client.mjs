@@ -640,6 +640,10 @@ export function createDshClient({ ctx, logger }) {
   }
   const workspaceRegistry = ctx.get?.('workspaceRegistry')
   if (workspaceRegistry?.get) {
+    client.sessionMarks = () => ({
+      archived: new Set(workspaceRegistry.archivedSessionIds),
+      pinned: new Set(workspaceRegistry.pinnedSessionIds),
+    })
     client.sessionInWorkspaces = (sessionId, workspaceIds) =>
       workspaceIds.some(workspaceId => workspaceRegistry.get(workspaceId)?.sessionIds.includes(sessionId))
     client.ensureWorkspaceMembership = async ({ workspaceId, sessionId, cwd }, signal) => {

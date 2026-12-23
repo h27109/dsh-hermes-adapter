@@ -92,6 +92,9 @@ test('HTTP authenticates before routing and forwards JSON bodies and query param
       async http(call) {
         calls.push(call)
         if (call.path === '/api/fail') throw Object.assign(new Error('No access'), { status: 403 })
+        if (call.path === '/api/sessions/shared-id') {
+          throw Object.assign(new Error('revision_conflict'), { status: 409, httpDetail: 'revision_conflict' })
+        }
         if (call.path === '/api/profiles/active') return { active: call.body.name }
       },
       rpc: async () => undefined,
@@ -115,6 +118,11 @@ test('HTTP authenticates before routing and forwards JSON bodies and query param
   const failure = await fetch(`${base}/api/fail`, { headers: auth })
   assert.equal(failure.status, 403)
   assert.deepEqual(await failure.json(), { error: 'No access' })
+  const conflict = await fetch(`${base}/api/sessions/shared-id`, {
+    method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: '{"archived":true}',
+  })
+  assert.equal(conflict.status, 409)
+  assert.deepEqual(await conflict.json(), { error: 'revision_conflict', detail: 'revision_conflict' })
 })
 
 test('HTTP rejects malformed JSON and bounded declared or streamed bodies', async (t) => {

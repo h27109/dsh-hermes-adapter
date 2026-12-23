@@ -47,6 +47,7 @@ function fixture(laterEvents = [], activeAttempt, todos, interactions) {
     assistant(3, 'Web response'), event(4, 'turn/end', { turn: 1, reason: {kind:'completed'} }), ...laterEvents]
   let cursor = history.at(-1).event.seq
   const accepted = new Set()
+  const sessionMarks = { archived: new Set(), pinned: new Set() }
   const turnRunning = () => history.findLast(({event})=>['turn/start','turn/end'].includes(event.type))?.event.type === 'turn/start'
   const state = { cursor, running: turnRunning(), active: true, queue: [], pendingInput: [] }
   function page(request) {
@@ -64,7 +65,19 @@ function fixture(laterEvents = [], activeAttempt, todos, interactions) {
     return { cursor: throughSeq, records: history.slice(start, end), hasMore: start > 0 }
   }
   const dsh = {
+    sessionMarks: () => sessionMarks,
     async call(namespace, method, args) {
+      if (namespace === 'workspace') {
+        assert.ok(['archiveSession', 'unarchiveSession'].includes(method))
+        calls.push([method, args])
+        const { sessionId } = args.request
+        if (method === 'archiveSession') {
+          if (state.running) throw Object.assign(new Error('Session active'), { code: 'workspace/session-active' })
+          sessionMarks.archived.add(sessionId)
+          sessionMarks.pinned.delete(sessionId)
+        } else sessionMarks.archived.delete(sessionId)
+        return { archivedSessionIds: [...sessionMarks.archived, 'private-dsh-id'] }
+      }
       assert.equal(namespace, 'session')
       calls.push([method, args])
       if (method === 'list') { assert.deepEqual(args, { _request: {} }); return { items: rows } }
@@ -115,7 +128,7 @@ function fixture(laterEvents = [], activeAttempt, todos, interactions) {
     state.running = turnRunning()
     todos = nextTodos
   }
-  return { adapter, calls, streams, emitted, controller, request, accepted, workspace, dsh, advanceOpening,
+  return { adapter, calls, streams, emitted, controller, request, accepted, workspace, dsh, sessionMarks, advanceOpening,
     rpc: (method,params={}) => adapter.rpc({...request,method,params}),
     http:(path,params={}) => adapter.http({...request,method:'GET',path,query:new URLSearchParams(params)}) }
 }
@@ -217,6 +230,59 @@ test('lists actual DSH SessionIds and projects fixed-cut paged history to REST a
     assert.equal(snapshot.revision,5)
     await assert.rejects(f.rpc('session.resume',{session_id:'internal'}), {status:404})
     assert.equal(await f.rpc('session.delete',{session_id:'web-id'}),undefined)
+  } finally { await f.adapter.close() }
+})
+
+test('Hermes archive PATCH updates DSH and the archive feed without losing history', async () => {
+  const f = fixture()
+  const path = '/api/sessions/web-id'
+  const patch = (body, overrides) => f.adapter.http({ ...f.request, method: 'PATCH', path, body, ...overrides })
+  f.sessionMarks.pinned.add('web-id')
+  try {
+    const snapshot = await f.http(`${path}/mutation-snapshot`)
+    assert.deepEqual(snapshot, { exists: true, runtime_generation: 1, runtime_revision: 5, session_id: 'web-id' })
+    const request = { archived: true, expected_revision: snapshot.runtime_revision, request_id: 'archive-android', profile: 'office' }
+    const [archived, duplicate] = await Promise.all([patch(request), patch(request)])
+    assert.deepEqual(archived, { ok: true, archived: true, session_id: 'web-id', revision: 5, execution_generation: 1 })
+    assert.deepEqual(duplicate, archived)
+    assert.deepEqual(f.calls.filter(([method]) => method === 'archiveSession'), [['archiveSession', { request: { sessionId: 'web-id' } }]])
+    assert.deepEqual((await f.http('/api/sessions')).sessions, [])
+    const archivedPage = await f.http('/api/sessions', { archived: 'include', limit: '1' })
+    assert.equal(archivedPage.total, 1)
+    assert.deepEqual(archivedPage.sessions.map(row => [row.id, row.archived, row.pinned]), [['web-id', true, false]])
+    assert.equal((await f.http('/api/sessions', { archived: 'only', offset: '1' })).total, 1)
+    assert.equal((await f.http(path)).archived, 1)
+    assert.equal((await f.http(`${path}/messages`)).messages.at(-1).content, 'Web response')
+    assert.equal((await f.rpc('session.list')).sessions.length, 0)
+    assert.equal((await f.rpc('session.list', { archived: 'include' })).sessions[0].archived, true)
+
+    assert.equal((await patch({ archived: false, expected_revision: 5, request_id: 'restore-android' })).archived, false)
+    assert.equal((await f.http('/api/sessions')).sessions[0].id, 'web-id')
+    await patch(request)
+    assert.equal((await f.http(path)).archived, 0)
+    assert.equal(f.calls.filter(([method]) => method === 'archiveSession').length, 1)
+    f.sessionMarks.archived.add('web-id') // DSH Web archived the session independently.
+    assert.equal((await f.http('/api/sessions', { archived: 'only' })).sessions[0].archived, true)
+  } finally { await f.adapter.close() }
+})
+
+test('archive PATCH enforces session scope, mutation identity and DSH activity rules', async () => {
+  const f = fixture([event(5, 'turn/start', { turn: 2 })])
+  const path = '/api/sessions/web-id'
+  const patch = (body, overrides) => f.adapter.http({ ...f.request, method: 'PATCH', path, body, ...overrides })
+  const request = { archived: true, expected_revision: 6, request_id: 'archive-android' }
+  try {
+    await assert.rejects(patch({ ...request, archived: 'true' }), { status: 400 })
+    await assert.rejects(patch({ ...request, archived: true, hidden: true }), { status: 400 })
+    await assert.rejects(patch({ ...request, expected_revision: 4 }), { status: 409, message: 'revision_conflict' })
+    await assert.rejects(patch(request, { path: '/api/sessions/internal' }), { status: 404 })
+    await assert.rejects(patch(request, { device: { id: 'denied', workspaceIds: [] } }), { status: 404 })
+    await assert.rejects(patch(request), { status: 409, message: 'session_busy' })
+    assert.equal((await f.http(path)).archived, 0)
+    f.advanceOpening([event(6, 'turn/end', { turn: 2, reason: { kind: 'completed' } })])
+    assert.equal((await patch({ ...request, expected_revision: 7 })).archived, true)
+    await assert.rejects(patch({ ...request, archived: false, expected_revision: 7 }), { status: 409 })
+    assert.equal((await patch({ archived: false })).archived, false)
   } finally { await f.adapter.close() }
 })
 

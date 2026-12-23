@@ -310,7 +310,8 @@ export async function startHermesServer({
       if (status >= 500) warn('Hermes HTTP request failed')
       const fallback = STATUS_CODES[status] ?? 'Request failed'
       const message = status < 500 && typeof error?.message === 'string' ? error.message : fallback
-      sendJson(response, status, { error: message })
+      const detail = status < 500 && typeof error?.httpDetail === 'string' ? error.httpDetail : undefined
+      sendJson(response, status, { error: message, detail })
     } finally {
       untrack?.()
       request.off('error', end)

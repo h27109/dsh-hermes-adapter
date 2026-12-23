@@ -7,9 +7,14 @@ const MAX_PAGES = 512
 const REPLAY_LIMIT = 512
 const EXECUTION_GENERATION = 1
 const RECEIPT_LIMIT = 4096
+const ARCHIVE_FIELDS = new Set(['archived', 'profile', 'request_id', 'expected_revision', 'expected_generation'])
 
 function failure(message, status = 400, rpcCode = -32602) {
   return Object.assign(new Error(message), { status, rpcCode })
+}
+
+function archiveConflict(detail) {
+  return Object.assign(failure(detail, 409), { httpDetail: detail })
 }
 
 function requiredString(value, name) {
@@ -161,7 +166,19 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
 
   async function rawList(signal) {
     const result = await dsh.call('session', 'list', { _request: {} }, signal)
-    return result.items.filter(visibleSession)
+    const items = result.items.filter(visibleSession)
+    // DSH's session list omits workspace registry marks, including for cold sessions.
+    const marks = dsh.sessionMarks?.()
+    return marks ? items.map(item => ({ ...item, archived: marks.archived.has(item.sessionId), pinned: marks.pinned.has(item.sessionId) })) : items
+  }
+
+  function archiveFilter(value = 'exclude') {
+    switch (value) {
+      case 'include': return () => true
+      case 'only': return item => Boolean(item.archived)
+      case 'exclude': return item => !item.archived
+      default: throw failure('Invalid archived filter')
+    }
   }
 
   async function list(args) {
@@ -984,23 +1001,69 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     return record.promise
   }
 
+  async function archiveSession(sessionId, args) {
+    const { body, device, profile, signal } = args
+    const { archived, expected_revision: expectedRevision, expected_generation: expectedGeneration, request_id: requestId } = body
+    if (typeof archived !== 'boolean' || Object.keys(body).some(key => !ARCHIVE_FIELDS.has(key))) throw failure('Invalid archive request')
+    if (requestId !== undefined) requiredString(requestId, 'request_id')
+    if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) throw failure('Invalid expected revision')
+    if (expectedGeneration !== undefined && expectedGeneration !== EXECUTION_GENERATION) throw archiveConflict('stale_generation')
+    await find(sessionId, args)
+
+    const key = requestId === undefined ? undefined : hash(['archive', profile, sessionId, device.id, requestId])
+    const prior = mutations.get(key)
+    if (prior) {
+      if (prior.archived !== archived) throw failure('Archive request ID was reused with a different state', 409)
+      return prior.promise
+    }
+    if (key !== undefined) reserveReceipt(mutations)
+    const operation = async () => {
+      const { cursor } = await call('state', { sessionId }, signal)
+      const revision = cursor + 1
+      if (expectedRevision !== undefined && expectedRevision !== revision) throw archiveConflict('revision_conflict')
+      try {
+        // Use the same durable registry mutation and activity check as DSH Web.
+        await dsh.call('workspace', archived ? 'archiveSession' : 'unarchiveSession', { request: { sessionId } }, signal)
+      } catch (error) {
+        if (error?.code === 'workspace/session-active') throw archiveConflict('session_busy')
+        if (error?.code === 'session/not-found') throw failure('Session not found', 404, -32004)
+        throw error
+      }
+      return { ok: true, archived, session_id: sessionId, revision, execution_generation: EXECUTION_GENERATION }
+    }
+    const promise = operation()
+    if (key !== undefined) {
+      const record = { archived, promise }
+      mutations.set(key, record)
+      promise.then(() => { record.settled = true }, () => { if (mutations.get(key) === record) mutations.delete(key) })
+    }
+    return promise
+  }
+
   async function http(args) {
-    const { profile, method, path, query, signal } = args
-    if (method !== 'GET') return undefined
-    if (path === '/api/sessions') {
+    const { profile, method, path, query, body, signal } = args
+    if (method === 'GET' && path === '/api/sessions') {
       const includeHidden = ['true', '1'].includes(getQuery(query, 'include_hidden'))
-      const items = (await list(args)).filter(item => includeHidden || item.sessionId !== canonicalSessionId(profile))
+      const wanted = archiveFilter(getQuery(query, 'archived') ?? undefined)
+      const items = (await list(args)).filter(item => wanted(item) && (includeHidden || item.sessionId !== canonicalSessionId(profile)))
       const limit = integer(getQuery(query, 'limit'), 50, 500, 1)
       const offset = integer(getQuery(query, 'offset'), 0, Number.MAX_SAFE_INTEGER)
       const sessions = items.slice(offset, offset + limit).map(item => summaryRow(item, profile))
       return { limit, offset, sessions, storage: {}, total: items.length }
     }
-    const match = /^\/api\/sessions\/([^/]+)(\/messages)?$/.exec(path)
+    const match = /^\/api\/sessions\/([^/]+)(?:\/(messages|mutation-snapshot))?$/.exec(path)
     if (!match || ['search', 'sidebar'].includes(match[1])) return undefined
+    const archiveWrite = method === 'PATCH' && !match[2] && body && Object.hasOwn(body, 'archived')
+    if (method !== 'GET' && !archiveWrite) return undefined
     let sessionId
     try { sessionId = decodeURIComponent(match[1]) } catch { throw failure('Invalid SessionId') }
+    if (archiveWrite) return archiveSession(sessionId, args)
     const item = await find(sessionId, args)
     if (!match[2]) return summaryRow(item, profile, true)
+    if (match[2] === 'mutation-snapshot') {
+      const { cursor } = await call('state', { sessionId }, signal)
+      return { exists: true, runtime_generation: EXECUTION_GENERATION, runtime_revision: cursor + 1, session_id: sessionId }
+    }
     const limit = integer(getQuery(query, 'limit'), 100, 500, 1)
     const offset = integer(getQuery(query, 'offset'), 0, Number.MAX_SAFE_INTEGER)
     const order = getQuery(query, 'order') ?? 'latest'
@@ -1068,9 +1131,10 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     if (method === 'delegation.status') return { active: [], paused: [], max_spawn_depth: 0, max_concurrent_children: 0 }
     if (method === 'session.list' || method === 'session.active_list') {
       const items = await list(args)
-      const sessions = items.filter(item => method === 'session.list'
+      const wanted = archiveFilter(method === 'session.list' ? params.archived : undefined)
+      const sessions = items.filter(item => wanted(item) && (method === 'session.list'
         ? params.include_hidden === true || item.sessionId !== canonicalSessionId(profile)
-        : item.agentAvailable || item.running).map(item => {
+        : item.agentAvailable || item.running)).map(item => {
         const row = summaryRow(item, profile)
         return { ...row, current: false, model: row.model ?? '', title: row.title ?? '',
           message_count: row.message_count ?? 0, session_key: item.sessionId, status: item.running ? 'streaming' : 'idle' }
