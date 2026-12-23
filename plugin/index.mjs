@@ -7,6 +7,7 @@ import { createDshClient } from './src/dsh-client.mjs';
 import { startHermesServer } from './src/hermes-server.mjs';
 import { createProfileRouter } from './src/profiles.mjs';
 import { createModels } from './src/models.mjs';
+import { networkModes, resolveNetwork } from './src/network.mjs';
 import { createProviders } from './src/providers.mjs';
 import { scheduleHttp } from './src/schedules.mjs';
 import { createWorkspaces } from './src/workspaces.mjs';
@@ -25,8 +26,12 @@ const profileConfig = z.object({
 });
 
 export const Config = z.object({
-  listen: z.object({ host: z.string().default('127.0.0.1'), port: z.number().default(9132) }).default({}),
-  publicUrl: z.string(),
+  networkMode: z.union(networkModes.map(mode => z.const(mode))).description('loopback for local use, lan for a private LAN IP, tailscale for a Tailscale IP, proxy for a loopback reverse proxy or tunnel. When omitted, publicUrl selects proxy; otherwise loopback.'),
+  listen: z.object({
+    host: z.string().default('127.0.0.1').description('Exact IP address to listen on, matching the selected networkMode.'),
+    port: z.number().default(9132).description('Hermes HTTP and WebSocket listener port.'),
+  }).default({}),
+  publicUrl: z.string().description('Client-facing HTTP or HTTPS origin. Required for proxy mode; optional HTTP hostname for direct access.'),
   instanceId: z.string(),
   defaultProfile: z.string().default('office'),
   profiles: z.dict(profileConfig).default({ office: { label: 'Office', backend: 'local' } }),
@@ -82,8 +87,7 @@ export async function apply(ctx, config) {
   const logger = ctx.logger;
   const profileContext = ctx.get('profileContext');
   const dshProfile = profileContext?.name;
-  const { host, port } = config.listen;
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid Hermes listener port');
+  const network = resolveNetwork({ ...config.listen, networkMode: config.networkMode, publicUrl: config.publicUrl });
   const localProfiles = Object.values(config.profiles).filter(profile => profile.backend === 'local');
   if (localProfiles.length !== 1) throw new Error('Exactly one Hermes profile must use the current DSH Host');
   if (localProfiles[0].expectedDshProfile && localProfiles[0].expectedDshProfile !== dshProfile) {
@@ -115,9 +119,10 @@ export async function apply(ctx, config) {
     local = createLocalBackend({ dsh, workspaceRoots: config.workspaceRoots, defaultWorkspace: config.defaultWorkspace, logger, blockedRefs });
     router = createProfileRouter({ profiles: config.profiles, defaultProfile: config.defaultProfile, local, resolveCredential, logger });
     listener = await startHermesServer({
-      host,
-      port,
-      publicUrl: config.publicUrl || undefined,
+      host: network.host,
+      port: network.port,
+      networkMode: network.mode,
+      publicUrl: network.origin,
       instanceId: config.instanceId || `dsh-${dshProfile || 'web'}`,
       adapterVersion: manifest.version,
       dshProfile,
@@ -139,7 +144,7 @@ export async function apply(ctx, config) {
     }, 5_000);
     rotationTimer.unref?.();
     ctx.effect(() => close, 'hermes-adapter');
-    logger?.info(`Hermes adapter listening on ${host}:${listener.address.port}`);
+    logger?.info(`Hermes adapter (${network.mode}) listening on ${network.host}:${listener.address.port}`);
   } catch (error) {
     await close();
     throw error;

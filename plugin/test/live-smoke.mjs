@@ -2,14 +2,19 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { resolveNetwork } from '../src/network.mjs';
 
 const [address, tokenFile, mode] = process.argv.slice(2);
 if (!address || !tokenFile || (mode !== undefined && mode !== '--turn')) {
   throw new Error('Usage: node test/live-smoke.mjs URL TOKEN_FILE [--turn]');
 }
 const origin = new URL(address);
-if (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(origin.hostname))) {
-  throw new Error('Use an HTTPS or loopback HTTP URL');
+if (origin.protocol !== 'https:') {
+  const host = origin.hostname.replace(/^\[|\]$/g, '')
+  const privateHttp = origin.protocol === 'http:' && ['loopback', 'lan', 'tailscale'].some(networkMode => {
+    try { resolveNetwork({ networkMode, host }); return true } catch { return false }
+  });
+  if (!privateHttp) throw new Error('Use HTTPS or a loopback, LAN, or Tailscale HTTP IP address');
 }
 const token = (await readFile(tokenFile, 'utf8')).trim();
 const signal = AbortSignal.timeout(mode === '--turn' ? 90_000 : 20_000);

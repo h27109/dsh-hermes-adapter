@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, STATUS_CODES } from 'node:http'
-import { isIP } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
 import { isForwardedDeviceId } from './devices.mjs'
+import { matchesNetworkOrigin, resolveNetwork } from './network.mjs'
 
 const BODY_LIMIT = 1024 * 1024
 const FRAME_LIMIT = 1024 * 1024
@@ -69,30 +69,6 @@ function requestUrl(request) {
   const url = new URL(target, ORIGIN_BASE)
   if (url.origin !== ORIGIN_BASE || url.hash) throw httpError(400, 'Invalid request target')
   return url
-}
-
-function publicOrigin(value) {
-  if (value === undefined) return undefined
-  if (!URL.canParse(value)) throw new TypeError('publicUrl must be an HTTP or HTTPS URL')
-  const parsed = new URL(value)
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-    throw new TypeError('publicUrl must be an HTTP or HTTPS URL')
-  }
-  return parsed.origin
-}
-
-function matchesOrigin(request, address, proxyOrigin) {
-  const origin = request.headers.origin
-  if (origin === undefined) return true
-  if (typeof origin !== 'string' || typeof request.headers.host !== 'string') return false
-  const parsed = URL.parse(origin)
-  if (!parsed || parsed.origin !== origin || !['http:', 'https:'].includes(parsed.protocol)) return false
-
-  const host = request.headers.host.toLowerCase()
-  const bound = address.family === 'IPv6' ? `[${address.address}]` : address.address
-  const localAuthorities = new Set([`${bound}:${address.port}`, `localhost:${address.port}`])
-  if (proxyOrigin === origin) return host === parsed.host || localAuthorities.has(host)
-  return parsed.protocol === 'http:' && parsed.host === host && localAuthorities.has(host)
 }
 
 function requestToken(request, url, upgrade) {
@@ -237,17 +213,13 @@ function validRpcId(value) {
 
 export async function startHermesServer({
   host = '127.0.0.1', port = 9132, authenticate, router, logger,
-  publicUrl, instanceId, dshProfile, adapterVersion,
+  networkMode, publicUrl, instanceId, dshProfile, adapterVersion,
 }) {
-  if (host !== 'localhost' && host !== '::1' && !(isIP(host) === 4 && host.startsWith('127.'))) {
-    throw new TypeError('Hermes server must bind a loopback address')
-  }
+  const network = resolveNetwork({ networkMode, host, port, publicUrl })
   if (typeof authenticate !== 'function' || typeof router?.http !== 'function' || typeof router?.rpc !== 'function') {
     throw new TypeError('Hermes server requires an authenticator and both router methods')
   }
 
-  const proxyOrigin = publicOrigin(publicUrl)
-  const listenHost = host === 'localhost' ? '127.0.0.1' : host
   const replayEpoch = randomUUID()
   const authorityEpoch = Date.now()
   const metadata = {
@@ -303,7 +275,7 @@ export async function startHermesServer({
     response.once('close', end)
     let untrack
     try {
-      if (!matchesOrigin(request, server.address(), proxyOrigin)) throw httpError(403, 'Origin not allowed')
+      if (!matchesNetworkOrigin(request, server.address(), network)) throw httpError(403, 'Origin not allowed')
       const url = requestUrl(request)
       const method = request.method
       const path = url.pathname
@@ -468,7 +440,7 @@ export async function startHermesServer({
     const onError = () => socket.destroy()
     socket.on('error', onError)
     try {
-      if (!matchesOrigin(request, server.address(), proxyOrigin)) return rejectUpgrade(socket, 403)
+      if (!matchesNetworkOrigin(request, server.address(), network)) return rejectUpgrade(socket, 403)
       const url = requestUrl(request)
       if (url.pathname !== '/api/ws') return rejectUpgrade(socket, 404)
       const authentication = await authenticateRequest(request, url, true)
@@ -495,7 +467,7 @@ export async function startHermesServer({
   server.on('upgrade', upgrade)
   await new Promise((resolve, reject) => {
     server.once('error', reject)
-    server.listen({ host: listenHost, port }, () => {
+    server.listen({ host: network.host, port: network.port }, () => {
       server.off('error', reject)
       resolve()
     })

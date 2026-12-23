@@ -24,13 +24,17 @@
 - Hermes Android `1.0.0`（versionCode 65，原版客户端）
 - Node.js 22 或更新版本（从源码安装及运行包的要求）
 
-已在运行 DSH Web 的 macOS Host 和 Android 模拟器上验证真实模型回复、断开重连、历史翻页、审批与模型管理。其他 DSH 或 Hermes 版本需要重新验证接口兼容性。
+已在运行 DSH Web 的 macOS Host 和 Android 模拟器上验证真实模型回复、断开重连、历史翻页、审批与模型管理。`0.1.2` 增加网络模式，并在实际 LAN 与 Tailscale 网卡上通过 HTTP 鉴权和 WebSocket 握手测试。其他 DSH 或 Hermes 版本需要重新验证接口兼容性。
 
 ## 安装与连接
 
 ### 1. 安装插件
 
-在目标 DSH Web Profile 的 **插件** 管理器中安装并启用 `dsh-hermes-adapter`。插件市场提供该包时可按名称搜索安装。
+在目标 DSH Web Profile 的 **插件** 管理器中安装并启用 `dsh-hermes-adapter`。插件市场的条目指向仓库的 `plugin/` 子目录，收录后可以在市场中搜索安装。仓库对外可访问时，也可指定 GitHub 子包路径进行安装：
+
+```bash
+dsh plugin --profile web add 'github:h27109/dsh-hermes-adapter#path:/plugin'
+```
 
 从源码安装时，下载完整项目，在源码根目录执行：
 
@@ -40,7 +44,7 @@ npm --prefix plugin ci
 
 随后在 DSH 插件管理器添加本地插件目录，选择项目中的 `plugin/` 目录（包含 `package.json` 和 `cordis.patch.yml`）。
 
-默认启动一个监听 `127.0.0.1:9132` 的 HTTP / WebSocket 服务，并向 Hermes 提供名为 `office` 的 Profile。DSH Host 启停时同步管理该监听器。
+默认启动一个监听 `127.0.0.1:9132` 的 HTTP / WebSocket 服务，并向 Hermes 提供名为 `office` 的 Profile。DSH Host 启停时同步管理该监听器。通过 `networkMode`、`listen` 和 `publicUrl` 可切换访问方式。
 
 ### 2. 创建手机连接令牌
 
@@ -57,11 +61,56 @@ chmod 600 "$token_file"
 
 把文件中的令牌填入手机的 **Session token** 输入框。保存文件时使用当前 DSH Host 用户身份。令牌须为 32–128 位 URL 安全字符。其变更会在新请求鉴权时生效，已建立的连接约每 5 秒检查一次轮换。
 
-### 3. 配置手机可访问的服务地址
+### 3. 选择网络模式
 
-插件默认只接受本机回环连接。手机访问时，可使用 Cloudflare Tunnel 或其他支持 WebSocket 的 HTTPS 反向代理，将自己的域名转发到插件端口。
+在 DSH 插件设置中填写适合自己网络的配置。以下各示例只展示网络相关字段，可以配合后文的 Profile、设备和工作区配置使用。域名、IP 和端口均为示例，请替换为自己的实际值。
 
-以自管理的 Cloudflare Tunnel ingress 为例，将对应 hostname 条目加入现有配置，并保留其他路由：
+| 网络模式 `networkMode` | 适用场景 | 手机连接地址示例 |
+| --- | --- | --- |
+| `loopback` | 本机调试或本机客户端 | `http://127.0.0.1:9132` |
+| `lan` | 手机和 DSH Host 在同一局域网 | `http://192.168.1.50:9132` |
+| `tailscale` | 手机和 DSH Host 加入同一 Tailnet | `http://100.80.10.20:9132` |
+| `proxy` | Cloudflare Tunnel、Tailscale Serve 或自建 HTTPS 反向代理 | `https://hermes.example.com` |
+
+所有模式都使用同一个 Hermes HTTP 和 WebSocket 协议，并执行 Session token 鉴权。Cloudflare、Tailscale 和其他反向代理由用户在自己的网络环境中配置，插件只管理自己的监听器及允许的客户端 Origin。
+
+#### 模式 A：局域网直连
+
+```yaml
+networkMode: lan
+listen:
+  host: 192.168.1.50
+  port: 9132
+```
+
+将 `host` 设置为 DSH Host 的实际私网 IPv4 或 ULA IPv6 地址。手机连接同一可信 Wi-Fi，访问 `http://192.168.1.50:9132`。如果 Host 防火墙拦截该端口，请允许对应局域网设备访问。此模式直接使用 HTTP/WS，令牌与会话内容在局域网传输时未加密，适合可信内网。监听具体网卡可以避免同时开放其他网卡。
+
+#### 模式 B：Tailscale 直连
+
+```yaml
+networkMode: tailscale
+listen:
+  host: 100.80.10.20
+  port: 9132
+```
+
+在 Host 和手机上连接同一个 Tailscale 网络，使用 `tailscale ip -4` 获取 Host 的实际 Tailscale IPv4 地址，也支持 Tailscale IPv6 地址。手机使用 `http://100.80.10.20:9132`，Tailnet 的访问策略决定设备间的可达性，传输通过 Tailscale 加密。使用 MagicDNS 主机名时，可以将 `publicUrl` 设为对应的 HTTP Origin，例如 `http://my-host.example.ts.net:9132`。
+
+如果希望使用 Tailscale 自带的 HTTPS 证书，可改用 `proxy` 模式，监听回环地址，并通过 Tailscale Serve 转发。例如在已启用 HTTPS 的 Tailnet 中使用 `tailscale serve --bg --https=9443 http://127.0.0.1:9132`，将 `publicUrl` 填为 Serve 给出的 `https://` 地址（包括实际端口）。手机在 Tailnet 内使用该地址。此方式也适用于其他私网 HTTPS 代理。
+
+#### 模式 C：Cloudflare Tunnel 或域名反向代理
+
+```yaml
+networkMode: proxy
+listen:
+  host: 127.0.0.1
+  port: 9132
+publicUrl: https://hermes.example.com
+```
+
+在代理中将自己的 HTTPS 域名转发到 `http://127.0.0.1:9132`，并转发 `/api/ws` 的 WebSocket Upgrade。`publicUrl` 是客户端访问的 Origin，服务端监听端口与公网 HTTPS 端口可以不同。例如也可把 `listen.port` 改为 `9312`，再将代理回源同步改为 `http://127.0.0.1:9312`。
+
+使用自管理的 Cloudflare Tunnel 时，将对应条目加入现有 ingress 配置，在最终默认规则之前保留其他域名路由：
 
 ```yaml
 ingress:
@@ -70,12 +119,23 @@ ingress:
   - service: http_status:404
 ```
 
-将 `hermes.example.com` 替换为自己的域名，配置其 DNS 指向活动的 Tunnel。已有 Tunnel 的用户只需增加对应回源规则。HTTP API 与 WebSocket `/api/ws` 使用相同域名。
+把域名的 DNS 指向活动 Tunnel。使用远程管理的 Tunnel 时，在 Cloudflare 控制台添加相同的 Public Hostname 与 HTTP 回源。插件无需 Cloudflare 账户凭据，也支持替代 Cloudflare 的 Nginx、Caddy 等 HTTPS 代理。
+
+#### 模式 D：本机调试
+
+```yaml
+networkMode: loopback
+listen:
+  host: 127.0.0.1
+  port: 9132
+```
+
+仅在 DSH Host 本机提供服务，用于本机测试。手机跨设备连接请选择上面的 LAN、Tailscale 或代理模式。现有省略 `networkMode` 的配置仍有效，有 `publicUrl` 时自动按 `proxy` 处理，其余使用 `loopback`。
 
 ### 4. 在 Hermes Android 连接
 
 1. 打开 Hermes Android 的 **Self-hosted** 服务器设置。
-2. 输入 `https://hermes.example.com`（使用自己配置的地址）。
+2. 输入所选网络模式对应的实际地址，HTTP 或 HTTPS 按上述配置填写。
 3. 选择 **Session token**，输入第 2 步创建的令牌。
 4. 连接后选择 `office`，打开现有会话或新建对话。
 
@@ -85,9 +145,10 @@ ingress:
 
 | 配置 | 含义 |
 | --- | --- |
-| `listen.host` | 回环地址，默认 `127.0.0.1` |
-| `listen.port` | Hermes 服务端口，默认 `9132` |
-| `publicUrl` | 对外 HTTPS 地址，例如 `https://hermes.example.com` |
+| `networkMode` | `loopback`、`lan`、`tailscale`、`proxy`，省略时根据 `publicUrl` 推断 |
+| `listen.host` | 与模式相符的具体监听 IP，默认 `127.0.0.1` |
+| `listen.port` | Hermes HTTP/WS 服务端口，默认 `9132` |
+| `publicUrl` | 客户端使用的完整 Origin（协议、域名或 IP、可选端口），代理模式必填；直连模式可选 HTTP 主机名 |
 | `instanceId` | Host 实例标识，多 Host 部署时为每个实例指定不同值 |
 | `defaultProfile` | 手机默认选择的 Hermes Profile，默认 `office` |
 | `profiles` | Hermes Profile 到当前或远端 DSH Host 的映射 |
@@ -95,9 +156,10 @@ ingress:
 | `defaultWorkspace` | 新聊天和 Bot Chat 的默认 DSH 工作区 ID、唯一名称或已授权绝对路径 |
 | `workspaceRoots` | 允许通过手机注册新项目的 Host 目录 |
 
-例如，将指定 DSH Web Host 映射为 `office`，并给默认手机授权：
+例如，将指定 DSH Web Host 映射为 `office`，使用域名代理模式并给默认手机授权：
 
 ```yaml
+networkMode: proxy
 listen:
   host: 127.0.0.1
   port: 9132
@@ -128,7 +190,7 @@ devices:
 
 ## 使用范围与权限
 
-应用自身通过 HTTPS 和 Session token 鉴权。持有有效令牌且获授权的设备可以查看对应 DSH 会话并提交提示词，DSH 的原生工具审批、沙箱和权限预设仍然生效。默认设备拥有审批和模型管理资格，请像管理 DSH 登录凭据一样保护令牌，并为不同设备配置独立凭据。多 Host 部署需要为私有后端配置专用 `relay: true` 设备凭据。
+插件通过 Session token 鉴权，传输保护由所选网络方式提供（Tailscale 加密网络或外部 HTTPS 代理）。持有有效令牌且获授权的设备可以查看对应 DSH 会话并提交提示词，DSH 的原生工具审批、沙箱和权限预设仍然生效。默认设备拥有审批和模型管理资格，请像管理 DSH 登录凭据一样保护令牌，并为不同设备配置独立凭据。多 Host 部署需要为私有后端配置专用 `relay: true` 设备凭据。
 
 当前版本的 Routines 支持只读查看；OAuth 登录、Provider 自定义路由编辑和 APK 中的部分文件操作仍通过 DSH Web 完成。Hermes Android 1.0.0 的 Provider 删除密钥界面存在已知客户端兼容问题，可在 DSH Web 中进行删除。原生 Hermes 平台的管理功能、语音、完整附件传输和后台推送不在当前版本的实现范围内。
 

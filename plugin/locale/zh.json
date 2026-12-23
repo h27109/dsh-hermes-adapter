@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Hermes Android 接入",
-    "description": "通过回环监听器，将 Hermes Android 接入当前 DSH Web 的会话、工具审批和工作区。"
+    "description": "将 Hermes Android 接入当前 DSH Web 的会话、工具审批和工作区。可选择局域网、Tailscale 或域名代理模式，配置监听地址、端口和访问域名后，在手机的 Self-hosted 设置中使用 Session token 连接。"
   }
 }
