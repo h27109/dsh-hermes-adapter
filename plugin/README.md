@@ -18,6 +18,18 @@
 | Routines | 查看 DSH 定时任务、状态、执行计划和详情 |
 | 多 Profile | 通过同一手机入口访问多个 DSH Host，为不同设备配置 Profile、工作区和操作权限 |
 
+## 界面截图
+
+以下截图使用演示数据。
+
+| 会话列表 | 会话详情 | 工具审批 |
+| --- | --- | --- |
+| <img src="assets/screenshots/01-session-list.png" width="220" alt="会话列表"> | <img src="assets/screenshots/02-session-detail.png" width="220" alt="会话详情"> | <img src="assets/screenshots/03-approval.png" width="220" alt="工具审批"> |
+| 工具调用详情 | 任务列表（Execution） | Providers |
+| <img src="assets/screenshots/04-tool-call.png" width="220" alt="工具调用详情"> | <img src="assets/screenshots/05-execution-tasks.png" width="220" alt="任务列表"> | <img src="assets/screenshots/06-providers.png" width="220" alt="Providers"> |
+| 模型列表 |  |  |
+| <img src="assets/screenshots/07-models.png" width="220" alt="模型列表"> |  |  |
+
 ## 兼容性
 
 - DSH Web `0.2.2-rc.5`（插件声明的兼容版本）
