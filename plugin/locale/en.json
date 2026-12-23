@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hermes Android adapter",
+    "description": "Connect Hermes Android to this DSH Web host's sessions, tool approvals, and workspaces through a loopback listener."
+  }
+}

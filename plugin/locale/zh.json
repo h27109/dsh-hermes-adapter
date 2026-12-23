@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hermes Android 接入",
+    "description": "通过回环监听器，将 Hermes Android 接入当前 DSH Web 的会话、工具审批和工作区。"
+  }
+}

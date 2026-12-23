@@ -1,0 +1,19 @@
+{
+  "name": "dsh-hermes-adapter",
+  "version": "0.1.1",
+  "description": "Connects the Hermes Android app to DeepSeek Harness Web sessions, approvals, and workspaces.",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.mjs", "src", "locale", "cordis.patch.yml", "icon.svg", "README.md"],
+  "engines": { "dsh": "0.2.2-rc.5", "node": ">=22" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "ws": "^8.21.0"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

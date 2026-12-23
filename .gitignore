@@ -1,0 +1,18 @@
+# Local files and generated package artifacts
+.DS_Store
+node_modules/
+*.tgz
+*.log
+
+# Hermes APKs and extracted analysis kept locally
+/hermes-agent-apk/
+*.apk
+*.xapk
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.token
+*.pem
+*.key
