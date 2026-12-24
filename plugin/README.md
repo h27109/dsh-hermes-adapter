@@ -293,3 +293,7 @@ Install the same bundle on a second Web Host. Give it a distinct `instanceId`, a
 ## Test
 
 Run `npm test` in the package directory. Tests cover the HTTP and WebSocket interface and the adapters' public interfaces. Actual compatibility depends on the DSH and Android versions and the deployment's Tunnel routing.
+
+## License
+
+This project is licensed under the MITNC-1.0 license (MIT + NO CLAUDE): MIT-style permissive terms for everyone except Anthropic, PBC and its affiliates. See [LICENSE](LICENSE) for the full text.

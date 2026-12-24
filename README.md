@@ -218,3 +218,9 @@ npm --prefix plugin test
 ```
 
 测试覆盖协议适配、会话同步、历史分页、工作区授权、审批、模型和 Provider 管理，以及多 Host 路由与重连。
+
+## 许可证
+
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可证，详见 [LICENSE](LICENSE)。除 Anthropic 及其关联方外，其余用户可按 MIT 式条款自由使用、修改和分发。
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
