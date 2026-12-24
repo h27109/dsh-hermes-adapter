@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
-import { SESSION_ATTACH_METHODS, SESSION_CONFLICT_REASONS } from './routes.mjs'
+import { SESSION_ATTACH_METHODS, SESSION_CONFLICT_REASONS, SKILL_HTTP } from './routes.mjs'
 
 const PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const PUBLIC_ID = /^~([a-z0-9][a-z0-9_-]{0,63})~([A-Za-z0-9_-]+)$/
@@ -55,6 +55,7 @@ const REMOTE_HTTP = new Map([
 const SESSIONS_PATH = /^(\/api\/sessions\/)([^/]+)(\/(?:messages|mutation-snapshot))?$/
 const SCHEDULE_PATH = /^(\/api\/cron\/jobs\/)([^/]+)$/
 const MODEL_WRITES = new Set(['/api/model/set', '/api/model/moa', '/api/env', '/api/providers/validate'])
+const SKILL_WRITES = new Set(['/api/skills', '/api/skills/content', '/api/skills/toggle'])
 
 function routeError(message, status = 400, rpcCode = -32602) {
   return Object.assign(new Error(message), { status, rpcCode })
@@ -327,13 +328,14 @@ function scopedDevice(device, profile) {
   return { ...device, workspaceIds }
 }
 
-function relayHeaders(device) {
+function relayHeaders(device, skillRoute = false) {
   const context = { id: device.id, approvals: device.approvals === true, modelManagement: device.modelManagement === true,
+    ...(skillRoute && device.skillManagement === true ? { skillManagement: true } : {}),
     ...(device.workspaceIds === undefined ? {} : { workspaceIds: device.workspaceIds }) }
   return { 'X-Hermes-Relay-Context': Buffer.from(JSON.stringify(context)).toString('base64url') }
 }
 
-async function verifyBackend(profile, resolveCredential, signal, device, requireModelManagement = false) {
+async function verifyBackend(profile, resolveCredential, signal, device, { modelWrite, skillWrite, skillRoute } = {}) {
   signal.throwIfAborted()
   const separateReadOnly = device.approvals !== true && profile.readOnlyCredentialRef !== undefined
   const credentialRef = separateReadOnly ? profile.readOnlyCredentialRef : profile.credentialRef
@@ -364,13 +366,17 @@ async function verifyBackend(profile, resolveCredential, signal, device, require
   if (separateReadOnly && (await statusFor()).adapter_approvals !== false) {
     throw routeError('Profile backend requires a verified read-only credential', 403, -32003)
   }
-  const headers = relayHeaders(device)
+  const headers = relayHeaders(device, skillRoute)
   const status = await statusFor(headers)
   if (typeof status.adapter_approvals !== 'boolean' || typeof status.adapter_model_management !== 'boolean'
     || (device.approvals !== true && status.adapter_approvals !== false)
-    || (device.modelManagement !== true && status.adapter_model_management !== false)) throw forbidden()
-  if (requireModelManagement && status.adapter_model_management !== true) {
+    || (device.modelManagement !== true && status.adapter_model_management !== false)
+    || ((!skillRoute || device.skillManagement !== true) && status.adapter_skill_management === true)) throw forbidden()
+  if (modelWrite && status.adapter_model_management !== true) {
     throw routeError('Profile backend has not authorized model management', 403, -32003)
+  }
+  if (skillWrite && status.adapter_skill_management !== true) {
+    throw routeError('Profile backend has not authorized skill management', 403, -32003)
   }
   return { token, headers, approvals: status.adapter_approvals === true, modelManagement: status.adapter_model_management === true }
 }
@@ -696,15 +702,21 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
     if (!allows(device, profile.id)) throw forbidden()
     if (outgoingPath === '/api/env/reveal' && method === 'POST') throw forbidden()
     const modelWrite = method !== 'GET' && MODEL_WRITES.has(outgoingPath)
+    const skillRoute = SKILL_HTTP.get(outgoingPath)?.has(method)
+    const skillWrite = skillRoute && method !== 'GET' && SKILL_WRITES.has(outgoingPath)
     if (modelWrite && device.modelManagement !== true) throw forbidden()
+    if (skillWrite && device.skillManagement !== true) {
+      const message = 'This device cannot manage DSH skills'
+      throw Object.assign(routeError(message, 403, -32003), { httpDetail: message })
+    }
     unwrapCursors(profile, profiles, localProfile, query, undefined, body)
     const isDefaultProfile = profile.id === defaultProfile
     const scoped = scopedDevice(device, profile)
     if (profile.backend === 'local') return local.http({ ...args, device: scoped, profile: profile.id, isDefaultProfile, query, body, path: outgoingPath, signal })
     const archiveWrite = method === 'PATCH' && sessionPath && !sessionPath[3] && isRecord(body) && Object.hasOwn(body, 'archived')
-    if (!(REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET') || archiveWrite)) return undefined
+    if (!(skillRoute || REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET') || archiveWrite)) return undefined
     const operation = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT)])
-    const authorization = await verifyBackend(profile, resolveCredential, operation, scoped, modelWrite)
+    const authorization = await verifyBackend(profile, resolveCredential, operation, scoped, { modelWrite, skillWrite, skillRoute })
     const url = new URL(outgoingPath, profile.endpoint)
     query.set('profile', profile.upstreamProfile)
     url.search = query.toString()
@@ -715,6 +727,12 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
       ...(hasBody && { body: JSON.stringify(requestBody) }),
     })
     if (!response.ok) {
+      if (skillRoute && response.status >= 400 && response.status < 500 && response.status !== 401) {
+        const data = await readResponse(response).catch(() => { operation.throwIfAborted() })
+        const detail = data?.detail
+        const message = typeof detail === 'string' && detail.length <= 512 ? detail : 'Profile backend rejected the skill request'
+        throw Object.assign(routeError(message, response.status), { httpDetail: message })
+      }
       if (archiveWrite && response.status === 409) {
         const data = await readResponse(response).catch(() => { operation.throwIfAborted() })
         const detail = data?.detail ?? data?.error

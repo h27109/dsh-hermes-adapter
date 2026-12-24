@@ -71,9 +71,10 @@ export function createDevices({ dir, devices, resolveCredential }) {
       const stored = await current();
       const matches = devices.filter(device => equals(stored.get(device.id).digest, incoming));
       if (matches.length !== 1) return null;
-      const { id, profiles, approvals, modelManagement, workspaceAccess, relay } = matches[0];
+      const { id, profiles, approvals, modelManagement, skillManagement, workspaceAccess, relay } = matches[0];
       return Object.defineProperty({
         id, profiles, approvals: approvals === true, modelManagement: modelManagement === true,
+        ...(skillManagement === true ? { skillManagement: true } : {}),
         ...(workspaceAccess == null ? {} : { workspaceAccess }),
         ...(relay === undefined ? {} : { relay: relay === true }),
       }, 'generation', { value: stored.get(id).generation });

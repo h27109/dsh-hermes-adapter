@@ -15,7 +15,7 @@ const RELAY_HEADER_LIMIT = 8192
 const RELAY_DEVICE_ID_LIMIT = 1024
 const RELAY_WORKSPACE_LIMIT = 128
 const RELAY_WORKSPACE_ID_LIMIT = 256
-const RELAY_CONTEXT_KEYS = new Set(['id', 'approvals', 'modelManagement', 'workspaceIds'])
+const RELAY_CONTEXT_KEYS = new Set(['id', 'approvals', 'modelManagement', 'skillManagement', 'workspaceIds'])
 const ORIGIN_BASE = 'http://hermes.invalid'
 const SKIN = { name: 'default' }
 const PUBLIC_STATUS = { status: 'ok', hermes_dsh_adapter: true }
@@ -167,8 +167,9 @@ function readRelayContext(header) {
     throw invalid()
   }
   if (!object(context) || Object.keys(context).some(key => !RELAY_CONTEXT_KEYS.has(key))) throw invalid()
-  const { id, approvals, modelManagement, workspaceIds } = context
-  if (!validRelayId(id, RELAY_DEVICE_ID_LIMIT) || typeof approvals !== 'boolean' || typeof modelManagement !== 'boolean') {
+  const { id, approvals, modelManagement, skillManagement, workspaceIds } = context
+  if (!validRelayId(id, RELAY_DEVICE_ID_LIMIT) || typeof approvals !== 'boolean' || typeof modelManagement !== 'boolean' ||
+      (skillManagement !== undefined && typeof skillManagement !== 'boolean')) {
     throw invalid()
   }
   if (workspaceIds !== undefined && (!Array.isArray(workspaceIds) || workspaceIds.length > RELAY_WORKSPACE_LIMIT ||
@@ -191,6 +192,7 @@ function effectiveDevice(request, authenticatedDevice) {
     id: `relay:${scope}`,
     approvals: authenticatedDevice.approvals === true && context.approvals,
     modelManagement: authenticatedDevice.modelManagement === true && context.modelManagement,
+    skillManagement: authenticatedDevice.skillManagement === true && context.skillManagement === true,
   }
   if (context.workspaceIds !== undefined) {
     // The router also applies the authenticated credential's per-profile workspaceAccess.
@@ -204,6 +206,7 @@ function adapterPermissions(device) {
   return {
     adapter_approvals: device.approvals === true,
     adapter_model_management: device.modelManagement === true,
+    adapter_skill_management: device.skillManagement === true,
     ...(device.relay === true ? { adapter_relay: true } : {}),
   }
 }

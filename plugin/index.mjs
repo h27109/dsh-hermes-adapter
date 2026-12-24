@@ -10,6 +10,7 @@ import { createModels } from './src/models.mjs';
 import { networkModes, resolveNetwork } from './src/network.mjs';
 import { createProviders } from './src/providers.mjs';
 import { scheduleHttp } from './src/schedules.mjs';
+import { skillHttp } from './src/skills.mjs';
 import { createWorkspaces } from './src/workspaces.mjs';
 
 export const inject = ['webServer', 'connection', 'sessionController', 'workspaceController', 'workingDirectory', 'credentials'];
@@ -41,6 +42,7 @@ export const Config = z.object({
     profiles: z.array(z.string()),
     approvals: z.boolean().default(false),
     modelManagement: z.boolean().default(false),
+    skillManagement: z.boolean().default(false).description('Allows this device to create, edit, and toggle user DSH skills for its authorized profiles.'),
     workspaceAccess: z.dict(z.array(z.string().required())).default(null).description('Workspace IDs allowed per Hermes profile. An empty array grants no workspace access.'),
     relay: z.boolean().default(false).description('Allows a dedicated trusted adapter credential to relay mobile device identities and access restrictions.'),
   })).default([{ id: 'android', profiles: ['office'], approvals: true, modelManagement: true }]),
@@ -62,6 +64,8 @@ export function createLocalBackend({ dsh, workspaceRoots, defaultWorkspace, logg
       if (model !== undefined) return model;
       const provider = await providers.http(args);
       if (provider !== undefined) return provider;
+      const skill = await skillHttp(dsh, args);
+      if (skill !== undefined) return skill;
       const schedule = await scheduleHttp(dsh, args, workspace.canDeliverSession);
       if (schedule !== undefined) return schedule;
       const conversation = await conversations.http(args);

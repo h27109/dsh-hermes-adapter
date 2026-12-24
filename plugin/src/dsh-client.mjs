@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { isAbsolute, join } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import WebSocket from 'ws'
 
@@ -487,6 +488,31 @@ export function createDshClient({ ctx, logger }) {
   const agents = ctx.get?.('agents')
   const presets = ctx.get?.('agentPresets')
   const workingDirectory = ctx.workingDirectory
+  client.skillFiles = () => {
+    const fs = ctx.get?.('fs')
+    if (!fs) return undefined
+    const home = process.env.DSH_HOME?.trim() ? process.env.DSH_HOME : join(homedir(), '.dsh')
+    const expanded = home === '~' || /^~[/\\]/u.test(home) ? join(homedir(), home.slice(2)) : home
+    return { fs, root: resolve(expanded, 'skills') }
+  }
+  client.withProfileSkills = async (signal, use) => {
+    const operation = operationSignal(signal)
+    const registry = ctx.get?.('skills')
+    if (!registry) throw Object.assign(new Error('DSH skill registry is unavailable'), { status: 503 })
+    const lease = await presets?.acquireScope()
+    try {
+      checkSignal(operation)
+      // There is no workspace selector on the App's profile-wide Skills page.
+      const options = { scope: lease?.key, signal: operation }
+      return await use({
+        list: () => registry.list(options),
+        get: name => registry.get(name, options),
+        snapshot: () => registry.snapshot(options),
+      })
+    } finally {
+      await lease?.[Symbol.asyncDispose]()
+    }
+  }
   if (commands && agents) {
     client.discoverCatalog = async (session, signal) => {
       const operation = operationSignal(signal)

@@ -83,7 +83,7 @@ function representativeLocal(calls) {
 }
 
 async function privateFixture(t, profile, identity, { approvals = true, readOnly = false, readOnlyApprovals = false,
-  modelManagement = false, relay = true, workspaceAccess, configureLocal } = {}) {
+  modelManagement = false, skillManagement = false, relay = true, workspaceAccess, configureLocal } = {}) {
   const calls = []
   const relayToken = `private-test-token-${profile}`
   const readOnlyToken = `read-only-private-test-token-${profile}`
@@ -94,7 +94,7 @@ async function privateFixture(t, profile, identity, { approvals = true, readOnly
     host: '127.0.0.1', port, router, instanceId: identity,
     dshProfile: profile,
     authenticate(token) {
-      if (token === relayToken) return { id: `relay-${profile}`, profiles: [profile], approvals, modelManagement, relay, workspaceAccess }
+      if (token === relayToken) return { id: `relay-${profile}`, profiles: [profile], approvals, modelManagement, skillManagement, relay, workspaceAccess }
       if (readOnly && token === readOnlyToken) return { id: `relay-read-${profile}`, profiles: [profile], approvals: readOnlyApprovals, relay, workspaceAccess }
     },
   })
@@ -122,6 +122,37 @@ async function privateFixture(t, profile, identity, { approvals = true, readOnly
 function request(router, device, path, query, method = 'GET', body) {
   return router.http({ device, method, path, query: new URLSearchParams(query), body })
 }
+
+test('remote Skills reads the selected Host and requires skill management on both adapters', async t => {
+  const configureLocal = local => {
+    local.http = ({ method, path, body, device, profile, query }) => {
+      assert.equal(query.get('profile'), profile)
+      if (method === 'GET' && path === '/api/skills') return [{ name: `${profile}-skill`, locked: !device.skillManagement }]
+      assert.equal(path, '/api/skills/toggle')
+      assert.equal(body.profile, profile)
+      assert.equal(device.skillManagement, true)
+      assert.equal(device.modelManagement, false)
+      return { ok: true, name: body.name, enabled: body.enabled }
+    }
+  }
+  const personal = await privateFixture(t, 'personal', 'personal-skills', { skillManagement: true, configureLocal })
+  const readonly = await privateFixture(t, 'readonly', 'readonly-skills', { modelManagement: true, configureLocal })
+  const router = createProfileRouter({
+    profiles: { office, travel: { ...personal.config, upstreamProfile: 'personal' }, readonly: readonly.config },
+    defaultProfile: 'office', local: representativeLocal([]),
+    resolveCredential: ref => ref === 'personal' ? personal.relayToken : readonly.relayToken,
+  })
+  t.after(() => router.close())
+  const owner = { id: 'owner', profiles: ['travel', 'readonly'], skillManagement: true }
+  const reader = { id: 'reader', profiles: ['travel'], modelManagement: true }
+  assert.deepEqual(await request(router, owner, '/api/skills', { profile: 'travel' }), [{ name: 'personal-skill', locked: false }])
+  assert.deepEqual(await request(router, reader, '/api/skills', { profile: 'travel' }), [{ name: 'personal-skill', locked: true }])
+  const toggle = (device, profile) => request(router, device, '/api/skills/toggle', { profile }, 'PUT', { name: 'personal-skill', enabled: false, profile })
+  await assert.rejects(toggle(reader, 'travel'), { status: 403 })
+  await assert.rejects(toggle(owner, 'readonly'), { status: 403 })
+  assert.deepEqual(await toggle(owner, 'travel'), { ok: true, name: 'personal-skill', enabled: false })
+  await assert.rejects(request(router, owner, '/api/skills/toggle', { profile: 'travel' }, 'PUT', { profile: 'readonly' }), { status: 400 })
+})
 
 test('relays archive snapshots and PATCHes to the exact session owner and preserves conflict details', async (t) => {
   const personal = await privateFixture(t, 'personal', 'personal-test', {

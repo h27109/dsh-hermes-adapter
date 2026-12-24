@@ -84,6 +84,160 @@ test('native Routines list and detail read the actual DSH schedule catalog throu
   assert.equal((await get('/api/cron/jobs?profile=office', false)).status, 401);
 });
 
+test('native Skills lists the DSH profile catalog and an empty Hub through the authenticated route', async t => {
+  const dsh = {
+    withProfileSkills: (_signal, read) => read({
+      list: async () => [
+        { name: 'bundled-example', description: 'Included with DSH', source: 'bundled', invocation: { modelInvocable: true } },
+        { name: 'shared-example', description: 'Shared skill', source: 'user-agents', invocation: { modelInvocable: false } },
+      ],
+      get: async name => name === 'shared-example' ? {
+        description: 'Shared skill', content: 'Read-only instructions.',
+        path: '/host/sensitive/skill.md', invocation: { modelInvocable: false, userInvocable: true },
+      } : undefined,
+    }),
+  };
+  const local = createLocalBackend({ dsh, workspaceRoots: [] });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: token => token === 'fixture' ? { id: 'phone', profiles: ['office'] } : null });
+  t.after(async () => { await router.close(); await server.close(); });
+  const get = (path, token = 'fixture') => fetch(`http://127.0.0.1:${server.address.port}${path}`, { headers: { 'X-Hermes-Session-Token': token } });
+  const list = await get('/api/skills?profile=office');
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), [
+    { name: 'bundled-example', description: 'Included with DSH', category: 'bundled', enabled: true, locked: true, provenance: 'bundled', usage: 0 },
+    { name: 'shared-example', description: 'Shared skill', category: 'shared', enabled: false, locked: true, provenance: 'external', usage: 0 },
+  ]);
+  const read = await get('/api/skills/content?name=shared-example&profile=office');
+  assert.equal(read.status, 200);
+  const preview = await read.json();
+  assert.equal(preview.path, '/skills/shared-example/SKILL.md');
+  assert.match(preview.content, /Read-only instructions\./);
+  assert.doesNotMatch(JSON.stringify(preview), /\/host\/sensitive/);
+  const hub = await get('/api/skills/hub/sources?profile=office');
+  assert.equal(hub.status, 200);
+  assert.deepEqual(await hub.json(), { featured: [], index_available: false, installed: {}, sources: [] });
+  assert.equal((await get('/api/skills?profile=other')).status, 403);
+  assert.equal((await get('/api/skills', 'bad-token')).status, 401);
+});
+
+test('native Skills creates, edits and toggles a DSH skill with independent user invocation', async t => {
+  const root = '/dsh/skills';
+  const skillPath = `${root}/phone-skill/SKILL.md`;
+  let stored;
+  let version = 0;
+  const fs = {
+    lstat: async path => {
+      if (path === root || (stored !== undefined && path === `${root}/phone-skill`)) return { type: 'directory' };
+      if (path === `${root}/aliased`) return { type: 'symlink' };
+      if (stored !== undefined && path === skillPath) return { type: 'file', version };
+    },
+    resolve: async target => target,
+    processPath: target => target,
+    contains: (parent, target) => target.startsWith(`${parent}/`),
+    stat: async target => target === skillPath && stored !== undefined ? { type: 'file', version } : undefined,
+    readBytes: async target => {
+      assert.equal(target, skillPath);
+      return Buffer.from(stored);
+    },
+    writeText: async (target, content, expected) => {
+      assert.equal(target, skillPath);
+      assert.deepEqual(expected, stored === undefined ? { kind: 'createIfAbsent' } : { kind: 'replaceIfVersion', version });
+      stored = content;
+      version++;
+    },
+  };
+  const list = async () => stored === undefined ? [] : [{
+    name: 'phone-skill', description: 'A phone skill', path: skillPath, source: 'user-dsh',
+    invocation: { modelInvocable: !stored.includes('disable-model-invocation: true') },
+  }];
+  const dsh = {
+    skillFiles: () => ({ fs, root }),
+    withProfileSkills: (_signal, read) => read({ list, snapshot: async () => ({ skills: await list(), complete: true }) }),
+  };
+  const local = createLocalBackend({ dsh, workspaceRoots: [] });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: token => ({ id: token, profiles: ['office'], skillManagement: token === 'owner' }) });
+  t.after(async () => { await router.close(); await server.close(); });
+  const request = (method, path, body, token = 'owner') => fetch(`http://127.0.0.1:${server.address.port}/api/skills${path}`, {
+    method, headers: { 'X-Hermes-Session-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const content = '---\nname: my-skill\ndescription: A phone skill\nuser-invocable: false\n---\n\nOriginal body.\n';
+  const create = { name: 'phone-skill', category: 'Tools', content, profile: 'office' };
+  assert.equal((await request('POST', '', create, 'reader')).status, 403);
+  const created = await request('POST', '', create);
+  assert.equal(created.status, 200);
+  const receipt = await created.json();
+  assert.equal(receipt.success, true);
+  assert.equal(receipt.category, 'Tools');
+  assert.match(receipt.skill_md, /name: phone-skill/);
+  assert.equal((await request('POST', '', create)).status, 409);
+  assert.equal((await request('POST', '', { ...create, name: '../outside' })).status, 400);
+  assert.equal((await request('POST', '', { ...create, name: 'aliased' })).status, 409);
+  const contentUrl = '/content?name=phone-skill&profile=office';
+  const details = await (await request('GET', contentUrl, undefined, 'reader')).json();
+  assert.match(details.content, /Original body\./);
+  assert.equal(details.path, '/skills/phone-skill/SKILL.md');
+  const changed = details.content.replace('Original body.', 'Edited on Android.');
+  assert.equal((await request('PUT', '/content', { name: 'phone-skill', content: changed, profile: 'office' })).status, 200);
+  for (const enabled of [false, true]) {
+    const response = await request('PUT', '/toggle?profile=office', { name: 'phone-skill', enabled, profile: 'office' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { name: 'phone-skill', enabled, ok: true });
+    const [row] = await (await request('GET', '?profile=office')).json();
+    assert.equal(row.category, 'Tools');
+    assert.equal(row.enabled, enabled);
+    const { content: current } = await (await request('GET', contentUrl)).json();
+    assert.match(current, /Edited on Android\./);
+    assert.match(current, /user-invocable: false/);
+  }
+});
+
+test('native Skills manages grouped DSH skills while rejecting symlinked groups', async t => {
+  const root = '/dsh/skills';
+  const grouped = `${root}/team/engineering/grouped/SKILL.md`;
+  const linked = `${root}/linked/skill/SKILL.md`;
+  let stored = '---\nname: grouped\ndescription: A group skill\n---\n\nOriginal instructions.\n';
+  const fs = {
+    async lstat(path) {
+      if (path === grouped || path === linked) return { type: 'file', version: 'group-version' };
+      if (path === `${root}/linked`) return { type: 'symlink' };
+      return { type: 'directory' };
+    },
+    resolve: async path => path,
+    processPath: target => target,
+    contains: (parent, target) => target.startsWith(`${parent}/`),
+    async readBytes(target) { assert.equal(target, grouped); return Buffer.from(stored); },
+    async writeText(target, content, expected) {
+      assert.equal(target, grouped);
+      assert.deepEqual(expected, { kind: 'replaceIfVersion', version: 'group-version' });
+      stored = content;
+    },
+  };
+  const registry = { async list() {
+    return [{ name: 'grouped', path: grouped }, { name: 'linked', path: linked }].map(skill => ({
+      ...skill, source: 'user-dsh', provider: 'skill-sets', description: 'A group skill', invocation: { modelInvocable: true },
+    }));
+  } };
+  const dsh = { skillFiles: () => ({ fs, root }), withProfileSkills: (_signal, use) => use(registry) };
+  const local = createLocalBackend({ dsh, workspaceRoots: [] });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: () => ({ id: 'owner', profiles: ['office'], skillManagement: true }) });
+  t.after(async () => { await router.close(); await server.close(); });
+  const request = (method, path, body) => fetch(`http://127.0.0.1:${server.address.port}/api/skills${path}`, {
+    method, headers: { 'X-Hermes-Session-Token': 'fixture', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const [group, alias] = await (await request('GET', '')).json();
+  assert.equal(group.locked, false);
+  assert.equal(group.category, 'team');
+  assert.equal(alias.locked, true);
+  assert.equal((await request('PUT', '/toggle', { name: 'linked', enabled: false })).status, 403);
+  assert.equal((await request('PUT', '/toggle', { name: 'grouped', enabled: false })).status, 200);
+  const { content } = await (await request('GET', '/content?name=grouped')).json();
+  assert.match(content, /disable-model-invocation: true/);
+  assert.match(content, /Original instructions\./);
+});
+
 test('HTTP and WebSocket select the same authorized profile, preserving a Web session ID', async t => {
   const webSessionId = 'existing-web-session';
   const dsh = {

@@ -16,7 +16,7 @@
 | 审批与交互 | 工具单次允许或拒绝、单选、多选、自定义答案、计划审阅 |
 | 工作区 | 浏览 DSH Workspace、查看项目会话、创建或重命名项目、选择工作目录 |
 | 模型与 Provider | 会话模型及推理强度、Profile 默认模型、已配置 Provider 的 API Key 管理 |
-| DSH 命令与 Skills | 原生命令及用户可调用技能的动态目录、参数补全、`/permission`、`/model`、`/compact` |
+| DSH 命令与 Skills | 原生命令、技能补全，以及在 App 中查看、新建、编辑、批量启停用户技能 |
 | Routines | 查看 DSH 定时任务、状态、执行计划和详情 |
 | 多 Profile | 通过同一手机入口访问多个 DSH Host，为不同设备配置 Profile、工作区和操作权限 |
 
@@ -189,6 +189,7 @@ devices:
     profiles: [office]
     approvals: true
     modelManagement: true
+    skillManagement: true
 ```
 
 `approvals` 控制移动端处理审批、问题、Host 命令以及会话模型变更的权限。`modelManagement` 独立控制 Profile 默认模型及 Provider 凭据的修改。新增设备也可以使用 `credentialRef` 引用 DSH 中保存的独立凭据。对于仅能访问选定工作区的设备，设置 `workspaceAccess`，例如 `{ office: ["workspace-id"] }`。完全省略该字段时授予其指定 Profile 的全部工作区访问范围；显式配置则只授予列出的工作区 ID。
@@ -201,6 +202,7 @@ devices:
 - **Execution**：查看 DSH 当前任务清单与工具执行信息，断开重连时恢复任务状态。
 - **模型设置**：聊天中的模型选择仅影响该会话；**Settings → Agents → Model** 单独管理 Profile 默认模型。
 - **斜杠命令**：输入 `/` 查看当前会话可用的 DSH 原生命令与 Skills，选择或补全参数。
+- **技能管理**。在 **Settings → Agents → Skills** 中查看 Agent 所连 Host 的技能。给可信设备显式设置 `skillManagement: true` 后，可在 App 中新建、编辑及批量启停 `$DSH_HOME/skills`（默认 `~/.dsh/skills`）下的用户技能。开关控制 DSH 的 `disable-model-invocation`，手动 `/skill-name` 由 `user-invocable` 控制。`dsh-skill-sets` 的现有分组技能可按组筛选和编辑。内置和共享技能可查看，工作区技能随会话提供。Skill Hub 显示空目录。多 Host 部署中，设备和远端 relay 凭据都需要技能写入权限。
 - **会话分支**。等待当前轮次结束后，在目标回复下选择 **Branch in new chat**，确认后即可在新会话中续聊。适配器使用 DSH 原生分支，沿用 DSH 的工作区归属规则。设备需要 `approvals` 权限。超出 App 完整历史加载上限时，分支操作会提示错误。
 - **长会话**：打开后读取近期历史，使用 **Load earlier messages** 向前翻页。
 
@@ -219,7 +221,7 @@ npm --prefix plugin ci
 npm --prefix plugin test
 ```
 
-测试覆盖协议适配、会话同步、历史分页、工作区授权、审批、模型和 Provider 管理，以及多 Host 路由与重连。
+测试覆盖协议适配、会话同步、历史分页、工作区授权、审批、模型与 Provider 管理、Skills 读写和权限，以及多 Host 路由与重连。
 
 ## 许可证
 
