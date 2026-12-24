@@ -15,7 +15,7 @@ const RELAY_HEADER_LIMIT = 8192
 const RELAY_DEVICE_ID_LIMIT = 1024
 const RELAY_WORKSPACE_LIMIT = 128
 const RELAY_WORKSPACE_ID_LIMIT = 256
-const RELAY_CONTEXT_KEYS = new Set(['id', 'approvals', 'modelManagement', 'skillManagement', 'workspaceIds'])
+const RELAY_CONTEXT_KEYS = new Set(['id', 'approvals', 'modelManagement', 'skillManagement', 'pluginManagement', 'workspaceIds'])
 const ORIGIN_BASE = 'http://hermes.invalid'
 const SKIN = { name: 'default' }
 const PUBLIC_STATUS = { status: 'ok', hermes_dsh_adapter: true }
@@ -167,9 +167,10 @@ function readRelayContext(header) {
     throw invalid()
   }
   if (!object(context) || Object.keys(context).some(key => !RELAY_CONTEXT_KEYS.has(key))) throw invalid()
-  const { id, approvals, modelManagement, skillManagement, workspaceIds } = context
+  const { id, approvals, modelManagement, skillManagement, pluginManagement, workspaceIds } = context
   if (!validRelayId(id, RELAY_DEVICE_ID_LIMIT) || typeof approvals !== 'boolean' || typeof modelManagement !== 'boolean' ||
-      (skillManagement !== undefined && typeof skillManagement !== 'boolean')) {
+      (skillManagement !== undefined && typeof skillManagement !== 'boolean') ||
+      (pluginManagement !== undefined && typeof pluginManagement !== 'boolean')) {
     throw invalid()
   }
   if (workspaceIds !== undefined && (!Array.isArray(workspaceIds) || workspaceIds.length > RELAY_WORKSPACE_LIMIT ||
@@ -193,6 +194,7 @@ function effectiveDevice(request, authenticatedDevice) {
     approvals: authenticatedDevice.approvals === true && context.approvals,
     modelManagement: authenticatedDevice.modelManagement === true && context.modelManagement,
     skillManagement: authenticatedDevice.skillManagement === true && context.skillManagement === true,
+    pluginManagement: authenticatedDevice.pluginManagement === true && context.pluginManagement === true,
   }
   if (context.workspaceIds !== undefined) {
     // The router also applies the authenticated credential's per-profile workspaceAccess.
@@ -207,6 +209,7 @@ function adapterPermissions(device) {
     adapter_approvals: device.approvals === true,
     adapter_model_management: device.modelManagement === true,
     adapter_skill_management: device.skillManagement === true,
+    adapter_plugin_management: device.pluginManagement === true,
     ...(device.relay === true ? { adapter_relay: true } : {}),
   }
 }
@@ -305,7 +308,7 @@ export async function startHermesServer({
       const query = url.searchParams
       query.delete('token')
       query.delete('ticket')
-      const result = await router.http({ device, method, path, query, body, signal })
+      const result = await router.http({ device, method, path, query, body, signal, acceptLanguage: request.headers['accept-language'] })
       if (result === undefined) throw httpError(404, 'Not found')
       if (!signal.aborted) sendJson(response, 200, result)
     } catch (error) {

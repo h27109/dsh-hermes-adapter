@@ -1,11 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
-import { SESSION_ATTACH_METHODS, SESSION_CONFLICT_REASONS, SKILL_HTTP } from './routes.mjs'
+import { PLUGIN_HTTP, PLUGIN_RPC, SESSION_ATTACH_METHODS, SESSION_CONFLICT_REASONS, SKILL_HTTP } from './routes.mjs'
 
 const PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const PUBLIC_ID = /^~([a-z0-9][a-z0-9_-]{0,63})~([A-Za-z0-9_-]+)$/
 const BODY_LIMIT = 8 * 1024 * 1024
 const TIMEOUT = 10_000
+const PLUGIN_CHANGE_TIMEOUT = 120_000
 const SESSION_KEYS = new Set([
   'session_id', 'stored_session_id', 'parent_session_id', 'target_session_id',
   'branched_session_id', 'source_session_id', 'sessionId', 'storedSessionId',
@@ -31,7 +32,7 @@ const REMOTE_RPC = new Set([
   'session.status', 'session.control.read', 'session.usage', 'session.stats', 'process.list', 'rollback.list', 'delegation.status',
   'prompt.submit', 'approval.pending', 'approval.respond', 'clarify.lock', 'clarify.respond', 'request.answer',
   'commands.catalog', 'complete.slash', 'command.dispatch', 'slash.exec',
-  'model.options', 'config.get', 'config.set',
+  'model.options', 'config.get', 'config.set', ...PLUGIN_RPC,
   'projects.list', 'projects.get', 'projects.for_cwd', 'projects.tree', 'projects.project_sessions',
   'projects.set_active', 'projects.create', 'projects.update', 'projects.delete', 'complete.path',
 ])
@@ -56,6 +57,10 @@ const SESSIONS_PATH = /^(\/api\/sessions\/)([^/]+)(\/(?:messages|mutation-snapsh
 const SCHEDULE_PATH = /^(\/api\/cron\/jobs\/)([^/]+)$/
 const MODEL_WRITES = new Set(['/api/model/set', '/api/model/moa', '/api/env', '/api/providers/validate'])
 const SKILL_WRITES = new Set(['/api/skills', '/api/skills/content', '/api/skills/toggle'])
+
+function isPluginWrite(method, params) {
+  return method === 'plugins.manage' && params?.action != null && params.action !== 'list'
+}
 
 function routeError(message, status = 400, rpcCode = -32602) {
   return Object.assign(new Error(message), { status, rpcCode })
@@ -328,14 +333,15 @@ function scopedDevice(device, profile) {
   return { ...device, workspaceIds }
 }
 
-function relayHeaders(device, skillRoute = false) {
+function relayHeaders(device, { skillRoute, pluginRoute } = {}) {
   const context = { id: device.id, approvals: device.approvals === true, modelManagement: device.modelManagement === true,
     ...(skillRoute && device.skillManagement === true ? { skillManagement: true } : {}),
+    ...(pluginRoute && device.pluginManagement === true ? { pluginManagement: true } : {}),
     ...(device.workspaceIds === undefined ? {} : { workspaceIds: device.workspaceIds }) }
   return { 'X-Hermes-Relay-Context': Buffer.from(JSON.stringify(context)).toString('base64url') }
 }
 
-async function verifyBackend(profile, resolveCredential, signal, device, { modelWrite, skillWrite, skillRoute } = {}) {
+async function verifyBackend(profile, resolveCredential, signal, device, { modelWrite, skillWrite, skillRoute, pluginRoute } = {}) {
   signal.throwIfAborted()
   const separateReadOnly = device.approvals !== true && profile.readOnlyCredentialRef !== undefined
   const credentialRef = separateReadOnly ? profile.readOnlyCredentialRef : profile.credentialRef
@@ -366,22 +372,24 @@ async function verifyBackend(profile, resolveCredential, signal, device, { model
   if (separateReadOnly && (await statusFor()).adapter_approvals !== false) {
     throw routeError('Profile backend requires a verified read-only credential', 403, -32003)
   }
-  const headers = relayHeaders(device, skillRoute)
+  const headers = relayHeaders(device, { skillRoute, pluginRoute })
   const status = await statusFor(headers)
   if (typeof status.adapter_approvals !== 'boolean' || typeof status.adapter_model_management !== 'boolean'
     || (device.approvals !== true && status.adapter_approvals !== false)
     || (device.modelManagement !== true && status.adapter_model_management !== false)
-    || ((!skillRoute || device.skillManagement !== true) && status.adapter_skill_management === true)) throw forbidden()
+    || ((!skillRoute || device.skillManagement !== true) && status.adapter_skill_management === true)
+    || ((!pluginRoute || device.pluginManagement !== true) && status.adapter_plugin_management === true)) throw forbidden()
   if (modelWrite && status.adapter_model_management !== true) {
     throw routeError('Profile backend has not authorized model management', 403, -32003)
   }
   if (skillWrite && status.adapter_skill_management !== true) {
     throw routeError('Profile backend has not authorized skill management', 403, -32003)
   }
-  return { token, headers, approvals: status.adapter_approvals === true, modelManagement: status.adapter_model_management === true }
+  return { token, headers, approvals: status.adapter_approvals === true,
+    modelManagement: status.adapter_model_management === true, pluginManagement: status.adapter_plugin_management === true }
 }
 
-function makeSocket({ profile, connection, device, signal, resolveCredential, logger }) {
+function makeSocket({ profile, connection, device, signal, resolveCredential, logger, pluginRoute }) {
   const stopping = new AbortController()
   const lifetime = AbortSignal.any([stopping.signal, signal, connection.signal])
   const subscriptions = new Map()
@@ -556,9 +564,10 @@ function makeSocket({ profile, connection, device, signal, resolveCredential, lo
     transport = peer
     peer.ready = (async () => {
       const opening = AbortSignal.any([lifetime, peer.controller.signal, AbortSignal.timeout(TIMEOUT)])
-      const authorization = await verifyBackend(profile, resolveCredential, opening, device)
+      const authorization = await verifyBackend(profile, resolveCredential, opening, device, { pluginRoute })
       peer.approvals = authorization.approvals
       peer.modelManagement = authorization.modelManagement
+      peer.pluginManagement = authorization.pluginManagement
       opening.throwIfAborted()
       const url = new URL('/api/ws', profile.endpoint)
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -582,7 +591,8 @@ function makeSocket({ profile, connection, device, signal, resolveCredential, lo
             const ready = frame.params?.payload
             if (frame.method !== 'event' || frame.params?.type !== 'gateway.ready' || ready?.adapter_relay !== true
               || ready.adapter_instance_id !== profile.instanceId || ready.dsh_profile !== profile.expectedDshProfile
-              || ready.adapter_approvals !== peer.approvals || ready.adapter_model_management !== peer.modelManagement) {
+              || ready.adapter_approvals !== peer.approvals || ready.adapter_model_management !== peer.modelManagement
+              || (ready.adapter_plugin_management === true) !== peer.pluginManagement) {
               closeTransport(peer)
               return
             }
@@ -611,11 +621,13 @@ function makeSocket({ profile, connection, device, signal, resolveCredential, lo
   }
 
   async function rpc(method, params, requestSignal, afterReply) {
-    const waiting = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(TIMEOUT)])
+    const pluginWrite = isPluginWrite(method, params)
+    const waiting = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(pluginWrite ? PLUGIN_CHANGE_TIMEOUT : TIMEOUT)])
     if (!transport && retry) await waitFor(retry, waiting)
     waiting.throwIfAborted()
     const peer = transport ?? openTransport()
     await waitFor(peer.ready, waiting)
+    if (pluginWrite && !peer.pluginManagement) throw routeError('Profile backend has not authorized plugin management', 403, -32003)
     const gate = SESSION_ATTACH_METHODS.includes(method) ? beginGate(peer, params.session_id) : undefined
     let attached
     try {
@@ -703,6 +715,7 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
     if (outgoingPath === '/api/env/reveal' && method === 'POST') throw forbidden()
     const modelWrite = method !== 'GET' && MODEL_WRITES.has(outgoingPath)
     const skillRoute = SKILL_HTTP.get(outgoingPath)?.has(method)
+    const pluginRoute = method === 'GET' && PLUGIN_HTTP.has(outgoingPath)
     const skillWrite = skillRoute && method !== 'GET' && SKILL_WRITES.has(outgoingPath)
     if (modelWrite && device.modelManagement !== true) throw forbidden()
     if (skillWrite && device.skillManagement !== true) {
@@ -714,16 +727,17 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
     const scoped = scopedDevice(device, profile)
     if (profile.backend === 'local') return local.http({ ...args, device: scoped, profile: profile.id, isDefaultProfile, query, body, path: outgoingPath, signal })
     const archiveWrite = method === 'PATCH' && sessionPath && !sessionPath[3] && isRecord(body) && Object.hasOwn(body, 'archived')
-    if (!(skillRoute || REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET') || archiveWrite)) return undefined
+    if (!(skillRoute || pluginRoute || REMOTE_HTTP.get(path)?.has(method) || ((sessionPath || schedulePath) && method === 'GET') || archiveWrite)) return undefined
     const operation = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT)])
-    const authorization = await verifyBackend(profile, resolveCredential, operation, scoped, { modelWrite, skillWrite, skillRoute })
+    const authorization = await verifyBackend(profile, resolveCredential, operation, scoped, { modelWrite, skillWrite, skillRoute, pluginRoute })
     const url = new URL(outgoingPath, profile.endpoint)
     query.set('profile', profile.upstreamProfile)
     url.search = query.toString()
     const requestBody = isRecord(body) ? { ...body, profile: profile.upstreamProfile } : body
     const hasBody = requestBody !== undefined && method !== 'GET'
     const response = await requestBackend(url, authorization.token, {
-      method, signal: operation, headers: { ...authorization.headers, ...(hasBody && { 'Content-Type': 'application/json' }) },
+      method, signal: operation, headers: { ...authorization.headers, ...(hasBody && { 'Content-Type': 'application/json' }),
+        ...(pluginRoute && args.acceptLanguage && { 'Accept-Language': args.acceptLanguage }) },
       ...(hasBody && { body: JSON.stringify(requestBody) }),
     })
     if (!response.ok) {
@@ -764,12 +778,15 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
       sockets.set(connection, connections)
       connection.signal.addEventListener('abort', () => sockets.delete(connection), { once: true })
     }
-    const key = relayHeaders(device)['X-Hermes-Relay-Context']
-    let socket = connections.get(profile.id)
+    const pluginRoute = PLUGIN_RPC.has(method) && device.pluginManagement === true
+    // Keep plugin writes off the regular session transport and its reconnect path.
+    const socketId = pluginRoute ? `${profile.id}:plugins` : profile.id
+    const key = relayHeaders(device, { pluginRoute })['X-Hermes-Relay-Context']
+    let socket = connections.get(socketId)
     if (!socket || socket.key !== key || socket.signal.aborted) {
       socket?.stop()
-      socket = { ...makeSocket({ profile, connection, device, signal: lifetime.signal, resolveCredential, logger }), key }
-      connections.set(profile.id, socket)
+      socket = { ...makeSocket({ profile, connection, device, signal: lifetime.signal, resolveCredential, logger, pluginRoute }), key }
+      connections.set(socketId, socket)
     }
     return socket.rpc(method, { ...params, profile: profile.upstreamProfile }, signal, afterReply)
   }
@@ -818,6 +835,9 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
     if (method === 'config.get' && args.params?.key !== 'reasoning') return undefined
     if (method === 'config.set' && !['model', 'reasoning'].includes(args.params?.key)) return undefined
     if ((interaction(method) || method === 'session.mutate' || method === 'config.set') && device.approvals !== true) throw forbidden()
+    if (isPluginWrite(method, args.params) && device.pluginManagement !== true) {
+      throw routeError('This device cannot manage DSH plugins', 403, -32003)
+    }
     const { profile, params, query } = selectRouting(args, profiles, localProfile, selected(device))
     if (!allows(device, profile.id)) throw forbidden()
     unwrapCursors(profile, profiles, localProfile, query, params)

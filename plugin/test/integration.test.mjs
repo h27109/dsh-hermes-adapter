@@ -84,6 +84,120 @@ test('native Routines list and detail read the actual DSH schedule catalog throu
   assert.equal((await get('/api/cron/jobs?profile=office', false)).status, 401);
 });
 
+test('native Plugins lists the selected DSH profile bundles with no Host paths', async t => {
+  const pluginManager = {
+    listBundles: async () => [
+      { name: '@dsh/core', availability: 'installation', enabled: true, readOnlyReason: 'management-required', version: '1.2.3' },
+      { name: '@example/tool', availability: 'profile', installed: true, enabled: false, removable: true, version: '2.0.0',
+        source: 'link:/private/host/plugin', meta: { description: { en: 'Extra tools', zh: '扩展工具' } } },
+      { name: '@dsh/catalog', availability: 'missing', installTarget: { spec: '@dsh/catalog@1.0.0' } },
+    ],
+  };
+  const local = createLocalBackend({ dsh: {}, workspaceRoots: [], getPluginManager: () => pluginManager });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: token =>
+    ['reader', 'owner'].includes(token) ? { id: token, profiles: ['office'], pluginManagement: token === 'owner' } : null });
+  t.after(async () => { await router.close(); await server.close(); });
+  const get = (path, token = 'reader') => fetch(`http://127.0.0.1:${server.address.port}${path}`, {
+    headers: { 'X-Hermes-Session-Token': token, 'Accept-Language': 'zh-CN, en;q=0.8' },
+  });
+  const hub = '/api/dashboard/plugins/hub';
+  const response = await get(`${hub}?profile=office`, 'owner');
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.deepEqual(data, {
+    orphan_dashboard_plugins: [],
+    providers: { context_engine: '', context_options: [], memory_options: [], memory_provider: '' },
+    plugins: [
+      { auth_command: '', auth_required: false, can_remove: false, can_update_git: false, dashboard_manifest: null,
+        description: '', has_dashboard_manifest: false, name: '@dsh/core', path: '', removed_reason: null,
+        runtime_status: 'enabled', source: 'bundled', user_hidden: false, version: '1.2.3' },
+      { auth_command: '', auth_required: false, can_remove: true, can_update_git: false, dashboard_manifest: null,
+        description: '扩展工具', has_dashboard_manifest: false, name: '@example/tool', path: '', removed_reason: null,
+        runtime_status: 'disabled', source: 'user', user_hidden: false, version: '2.0.0' },
+    ],
+  });
+  assert.equal((await (await get(hub)).json()).plugins[1].can_remove, false);
+  assert.deepEqual(await (await get('/api/dashboard/plugins')).json(), []);
+  assert.equal((await get(`${hub}?profile=other`)).status, 403);
+  assert.equal((await get(hub, 'bad-token')).status, 401);
+});
+
+test('native Plugins toggles only an authorized profile bundle and reports persisted changes', async t => {
+  const bundle = { name: '@example/tool', availability: 'profile', installed: true, enabled: true };
+  const adapter = { name: 'dsh-hermes-adapter', availability: 'profile', installed: true, enabled: true, removable: true };
+  const pluginManager = {
+    async listBundles() { return [bundle, adapter]; },
+    async setBundleEnabled(name, enabled) {
+      assert.equal(name, bundle.name);
+      bundle.enabled = enabled;
+      return { application: enabled ? 'restart-required' : 'applied', changed: true, enabled };
+    },
+  };
+  const local = createLocalBackend({ dsh: {}, workspaceRoots: [], getPluginManager: () => pluginManager });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: token =>
+    ({ id: token, profiles: ['office'], pluginManagement: token === 'owner' }) });
+  const base = `127.0.0.1:${server.address.port}`;
+  const owner = new WebSocket(`ws://${base}/api/ws?token=owner`);
+  const reader = new WebSocket(`ws://${base}/api/ws?token=reader`);
+  t.after(async () => { owner.terminate(); reader.terminate(); await router.close(); await server.close(); });
+  await Promise.all([once(owner, 'open'), once(reader, 'open')]);
+  let id = 0;
+  const rpc = (ws, params) => exchange(ws, { id: ++id, method: 'plugins.manage', params: { name: bundle.name, action: 'toggle', enable: false, ...params } });
+  assert.equal((await rpc(reader)).error.code, -32003);
+  assert.equal((await rpc(owner, { profile: 'other' })).error.code, -32003);
+  assert.equal((await rpc(owner, { name: adapter.name })).error.code, -32003);
+  assert.equal((await rpc(owner, { enable: 'false' })).error.code, -32602);
+  assert.equal(bundle.enabled, true);
+  assert.deepEqual((await rpc(owner)).result, { name: bundle.name, enabled: false, ok: true, unchanged: false, restart_required: false });
+  const { plugins } = await (await fetch(`http://${base}/api/dashboard/plugins/hub?profile=office`, {
+    headers: { 'X-Hermes-Session-Token': 'owner' },
+  })).json();
+  assert.equal(plugins[0].runtime_status, 'disabled');
+  assert.equal(plugins[1].can_remove, false);
+  assert.deepEqual((await rpc(owner, { enable: true })).result, { name: bundle.name, enabled: true, ok: true, unchanged: false, restart_required: true });
+});
+
+test('native Plugins accepts DSH package specs and removes only removable profile bundles', async t => {
+  const bundles = [{ name: 'in-use', availability: 'profile', installed: true, removable: false }];
+  const pluginManager = {
+    async listBundles() { return bundles; },
+    async installBundle(spec, options) {
+      assert.equal(spec, 'github:example/plugins#path:/sample');
+      assert.deepEqual(options, { enabled: false });
+      bundles.push({ name: '@example/sample', availability: 'profile', installed: true, enabled: false, removable: true });
+      return { application: 'applied', changed: true, bundle: '@example/sample', enabled: false };
+    },
+    async removeBundle(name) {
+      assert.equal(name, '@example/sample');
+      bundles.pop();
+      return { application: 'applied', changed: true };
+    },
+  };
+  const local = createLocalBackend({ dsh: {}, workspaceRoots: [], getPluginManager: () => pluginManager });
+  const router = createProfileRouter({ profiles: { office: { backend: 'local' } }, defaultProfile: 'office', local });
+  const server = await startHermesServer({ port: 0, router, authenticate: token =>
+    ({ id: token, profiles: ['office'], pluginManagement: token === 'owner' }) });
+  const url = `127.0.0.1:${server.address.port}`;
+  const ws = new WebSocket(`ws://${url}/api/ws?token=owner`);
+  t.after(async () => { ws.terminate(); await router.close(); await server.close(); });
+  await once(ws, 'open');
+  let id = 0;
+  const rpc = params => exchange(ws, { id: ++id, method: 'plugins.manage', params });
+  const install = { action: 'install', identifier: 'example/plugins/sample', enable: false, force: false };
+  assert.equal((await rpc({ ...install, identifier: '/private/host/plugin' })).error.code, -32602);
+  assert.equal((await rpc({ ...install, identifier: 'https://github.com@example.org/example/plugins' })).error.code, -32602);
+  assert.equal((await rpc({ ...install, force: true })).error.code, -32602);
+  assert.deepEqual((await rpc(install)).result, {
+    ok: true, unchanged: false, restart_required: false, name: '@example/sample', enabled: false,
+  });
+  assert.equal((await rpc({ action: 'remove', name: 'in-use' })).error.code, -32003);
+  assert.equal((await rpc({ action: 'remove', name: '@example/sample' })).result.ok, true);
+  const { plugins } = (await rpc({ action: 'list' })).result;
+  assert.deepEqual(plugins.map(plugin => plugin.name), ['in-use']);
+});
+
 test('native Skills lists the DSH profile catalog and an empty Hub through the authenticated route', async t => {
   const dsh = {
     withProfileSkills: (_signal, read) => read({

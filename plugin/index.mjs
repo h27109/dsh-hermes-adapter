@@ -8,6 +8,7 @@ import { startHermesServer } from './src/hermes-server.mjs';
 import { createProfileRouter } from './src/profiles.mjs';
 import { createModels } from './src/models.mjs';
 import { networkModes, resolveNetwork } from './src/network.mjs';
+import { createPlugins } from './src/plugins.mjs';
 import { createProviders } from './src/providers.mjs';
 import { scheduleHttp } from './src/schedules.mjs';
 import { skillHttp } from './src/skills.mjs';
@@ -43,6 +44,7 @@ export const Config = z.object({
     approvals: z.boolean().default(false),
     modelManagement: z.boolean().default(false),
     skillManagement: z.boolean().default(false).description('Allows this device to create, edit, and toggle user DSH skills for its authorized profiles.'),
+    pluginManagement: z.boolean().default(false).description('Allows this trusted device to install, enable, disable, and remove bundles for its authorized DSH profiles.'),
     workspaceAccess: z.dict(z.array(z.string().required())).default(null).description('Workspace IDs allowed per Hermes profile. An empty array grants no workspace access.'),
     relay: z.boolean().default(false).description('Allows a dedicated trusted adapter credential to relay mobile device identities and access restrictions.'),
   })).default([{ id: 'android', profiles: ['office'], approvals: true, modelManagement: true }]),
@@ -50,12 +52,13 @@ export const Config = z.object({
   defaultWorkspace: z.string().default('').description('Default DSH workspace ID, unique title or authorized absolute directory for Office and new chats.'),
 });
 
-export function createLocalBackend({ dsh, workspaceRoots, defaultWorkspace, logger, blockedRefs = [] }) {
+export function createLocalBackend({ dsh, workspaceRoots, defaultWorkspace, logger, blockedRefs = [], getPluginManager = () => undefined }) {
   const workspace = createWorkspaces({ dsh, roots: workspaceRoots, defaultWorkspace, logger });
   const approvals = createApprovals({ dsh, logger, canDeliverSession: workspace.canDeliverSession });
   const conversations = createConversations({ dsh, workspace, logger, interactions: approvals });
   const models = createModels({ dsh, authorizeSession: workspace.authorizeSession, logger });
   const providers = createProviders({ dsh, logger, blockedRefs });
+  const plugins = createPlugins(getPluginManager, manifest.name);
   return {
     modelSummary: () => dsh.defaultModelSelection?.(),
     canonicalSession: args => conversations.canonicalSession(args),
@@ -66,6 +69,8 @@ export function createLocalBackend({ dsh, workspaceRoots, defaultWorkspace, logg
       if (provider !== undefined) return provider;
       const skill = await skillHttp(dsh, args);
       if (skill !== undefined) return skill;
+      const plugin = await plugins.http(args);
+      if (plugin !== undefined) return plugin;
       const schedule = await scheduleHttp(dsh, args, workspace.canDeliverSession);
       if (schedule !== undefined) return schedule;
       const conversation = await conversations.http(args);
@@ -74,6 +79,8 @@ export function createLocalBackend({ dsh, workspaceRoots, defaultWorkspace, logg
     async rpc(args) {
       const { connection, device, profile } = args;
       if (device.approvals === true && connection) approvals.attach(connection, device, profile);
+      const plugin = await plugins.rpc(args);
+      if (plugin !== undefined) return plugin;
       const interaction = await approvals.rpc(args);
       if (interaction !== undefined) return interaction;
       const model = await models.rpc(args);
@@ -120,7 +127,8 @@ export async function apply(ctx, config) {
   try {
     const blockedRefs = [...config.devices.map(device => device.credentialRef),
       ...Object.values(config.profiles).flatMap(profile => [profile.credentialRef, profile.readOnlyCredentialRef])].filter(Boolean);
-    local = createLocalBackend({ dsh, workspaceRoots: config.workspaceRoots, defaultWorkspace: config.defaultWorkspace, logger, blockedRefs });
+    local = createLocalBackend({ dsh, workspaceRoots: config.workspaceRoots, defaultWorkspace: config.defaultWorkspace,
+      logger, blockedRefs, getPluginManager: () => ctx.get('pluginManager') });
     router = createProfileRouter({ profiles: config.profiles, defaultProfile: config.defaultProfile, local, resolveCredential, logger });
     listener = await startHermesServer({
       host: network.host,

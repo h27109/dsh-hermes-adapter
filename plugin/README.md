@@ -15,6 +15,7 @@
 | 工作区 | 浏览 DSH Workspace、查看项目会话、创建或重命名项目、选择工作目录 |
 | 模型与 Provider | 会话模型及推理强度、Profile 默认模型、已配置 Provider 的 API Key 管理 |
 | DSH 命令与 Skills | 原生命令、技能补全，以及在 App 中查看、新建、编辑、批量启停用户技能 |
+| DSH 插件 | 查看所选 Profile 的插件，并按设备授权安装、启停和卸载 bundle |
 | Routines | 查看 DSH 定时任务、状态、执行计划和详情 |
 | 多 Profile | 通过同一手机入口访问多个 DSH Host，为不同设备配置 Profile、工作区和操作权限 |
 
@@ -190,7 +191,7 @@ devices:
     skillManagement: true
 ```
 
-`approvals` 控制移动端处理审批、问题、Host 命令以及会话模型变更的权限。`modelManagement` 独立控制 Profile 默认模型及 Provider 凭据的修改。新增设备也可以使用 `credentialRef` 引用 DSH 中保存的独立凭据。对于仅能访问选定工作区的设备，设置 `workspaceAccess`，例如 `{ office: ["workspace-id"] }`。完全省略该字段时授予其指定 Profile 的全部工作区访问范围；显式配置则只授予列出的工作区 ID。
+`approvals` 控制移动端处理审批、问题、Host 命令以及会话模型变更的权限。`modelManagement` 独立控制 Profile 默认模型及 Provider 凭据的修改。`pluginManagement` 默认为 `false`。启用后，设备可安装会在 Host 上运行代码的 DSH 插件，应只授予可信设备。新增设备也可以使用 `credentialRef` 引用 DSH 中保存的独立凭据。对于仅能访问选定工作区的设备，设置 `workspaceAccess`，例如 `{ office: ["workspace-id"] }`。完全省略该字段时授予其指定 Profile 的全部工作区访问范围；显式配置则只授予列出的工作区 ID。
 
 ## 使用说明
 
@@ -200,6 +201,7 @@ devices:
 - **模型设置**：聊天中的模型选择仅影响该会话；**Settings → Agents → Model** 单独管理 Profile 默认模型。
 - **斜杠命令**：输入 `/` 查看当前会话可用的 DSH 原生命令与 Skills，选择或补全参数。
 - **技能管理**。在 **Settings → Agents → Skills** 中查看 Agent 所连 Host 的技能。给可信设备显式设置 `skillManagement: true` 后，可在 App 中新建、编辑及批量启停 `$DSH_HOME/skills`（默认 `~/.dsh/skills`）下的用户技能。开关控制 DSH 的 `disable-model-invocation`，手动 `/skill-name` 由 `user-invocable` 控制。`dsh-skill-sets` 的现有分组技能可按组筛选和编辑。内置和共享技能可查看，工作区技能随会话提供。Skill Hub 显示空目录。多 Host 部署中，设备和远端 relay 凭据都需要技能写入权限。
+- **插件管理**。在 **Settings → Agents → 选择 Agent → Plugins** 查看对应 DSH Profile 的插件包。给可信设备设置 `pluginManagement: true` 后，可启停已安装的插件包、卸载允许移除的插件包，并通过右上角加号输入 npm 包名或 GitHub 仓库安装。DSH 核心和 Hermes 适配器由 DSH 管理。多 Host 部署时，设备和远端 relay 凭据都需要插件写入权限。
 - **长会话**：打开后读取近期历史，使用 **Load earlier messages** 向前翻页。
 
 ## 使用范围与权限
@@ -275,6 +277,10 @@ Hermes Routines reads the selected DSH profile's Schedule catalog and individual
 ## Skills management
 
 **Settings → Agents → Skills** lists the connected DSH Host's skills from its default Agent preset. Bundled, shared and custom skills are available for viewing. Set `skillManagement: true` on a trusted device to create, edit and toggle skills in `$DSH_HOME/skills` (normally `~/.dsh/skills`). Existing groups from `dsh-skill-sets` under the same root are editable and appear as category filters. A remote profile also requires the flag on its relay credential. The Android toggle updates DSH's `disable-model-invocation`. Explicit slash invocation follows the separate `user-invocable` setting. Project skills appear in each chat's slash menu. The Hermes Skill Hub shows an empty catalog.
+
+## Plugin management
+
+**Settings → Agents → select an Agent → Plugins** lists the bundles installed or enabled on its DSH profile. A trusted device with `pluginManagement: true` can toggle installed bundles, remove removable packages, and install DSH bundles by npm name or GitHub repository. This permission allows code to run on the Host and defaults to `false`. Remote profiles require the same grant on the relay credential. Manage core bundles, the adapter itself, upgrades and build approvals in DSH Web.
 
 ## Slash commands
 

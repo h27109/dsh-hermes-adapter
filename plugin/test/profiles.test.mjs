@@ -83,7 +83,7 @@ function representativeLocal(calls) {
 }
 
 async function privateFixture(t, profile, identity, { approvals = true, readOnly = false, readOnlyApprovals = false,
-  modelManagement = false, skillManagement = false, relay = true, workspaceAccess, configureLocal } = {}) {
+  modelManagement = false, skillManagement = false, pluginManagement = false, relay = true, workspaceAccess, configureLocal } = {}) {
   const calls = []
   const relayToken = `private-test-token-${profile}`
   const readOnlyToken = `read-only-private-test-token-${profile}`
@@ -94,7 +94,7 @@ async function privateFixture(t, profile, identity, { approvals = true, readOnly
     host: '127.0.0.1', port, router, instanceId: identity,
     dshProfile: profile,
     authenticate(token) {
-      if (token === relayToken) return { id: `relay-${profile}`, profiles: [profile], approvals, modelManagement, skillManagement, relay, workspaceAccess }
+      if (token === relayToken) return { id: `relay-${profile}`, profiles: [profile], approvals, modelManagement, skillManagement, pluginManagement, relay, workspaceAccess }
       if (readOnly && token === readOnlyToken) return { id: `relay-read-${profile}`, profiles: [profile], approvals: readOnlyApprovals, relay, workspaceAccess }
     },
   })
@@ -152,6 +152,40 @@ test('remote Skills reads the selected Host and requires skill management on bot
   await assert.rejects(toggle(owner, 'readonly'), { status: 403 })
   assert.deepEqual(await toggle(owner, 'travel'), { ok: true, name: 'personal-skill', enabled: false })
   await assert.rejects(request(router, owner, '/api/skills/toggle', { profile: 'travel' }, 'PUT', { profile: 'readonly' }), { status: 400 })
+})
+
+test('remote Plugins uses the selected Host and requires plugin management at both ends', async t => {
+  const configureLocal = local => {
+    local.http = ({ device, profile, query }) => {
+      assert.equal(query.get('profile'), profile)
+      return { plugins: [{ name: `${profile}-bundle`, can_remove: device.pluginManagement === true }] }
+    }
+    local.rpc = ({ device, params, profile }) => {
+      assert.equal(params.profile, profile)
+      assert.equal(device.pluginManagement, true)
+      return { name: params.name, ok: true }
+    }
+  }
+  const personal = await privateFixture(t, 'personal', 'personal-plugins', { pluginManagement: true, configureLocal })
+  const readonly = await privateFixture(t, 'readonly', 'readonly-plugins', { configureLocal })
+  const router = createProfileRouter({
+    profiles: { office, travel: { ...personal.config, upstreamProfile: 'personal' }, readonly: readonly.config },
+    defaultProfile: 'office', local: representativeLocal([]),
+    resolveCredential: ref => ref === 'personal' ? personal.relayToken : readonly.relayToken,
+  })
+  const connection = authenticatedConnection('plugin-client')
+  t.after(async () => { connection.close(); await router.close() })
+  const owner = { id: 'owner', profiles: ['travel', 'readonly'], approvals: true, pluginManagement: true }
+  const reader = { id: 'reader', profiles: ['travel'], approvals: true }
+  const list = (device, profile) => request(router, device, '/api/dashboard/plugins/hub', { profile })
+  assert.deepEqual(await list(owner, 'travel'), { plugins: [{ name: 'personal-bundle', can_remove: true }] })
+  assert.deepEqual(await list(reader, 'travel'), { plugins: [{ name: 'personal-bundle', can_remove: false }] })
+  assert.deepEqual(await list(owner, 'readonly'), { plugins: [{ name: 'readonly-bundle', can_remove: false }] })
+  const toggle = (device, profile) => router.rpc({ device, method: 'plugins.manage', connection,
+    params: { action: 'toggle', profile, name: 'personal-bundle', enable: true } })
+  await assert.rejects(toggle(reader, 'travel'), { status: 403 })
+  await assert.rejects(toggle(owner, 'readonly'), { status: 403 })
+  assert.deepEqual(await toggle(owner, 'travel'), { name: 'personal-bundle', ok: true })
 })
 
 test('relays archive snapshots and PATCHes to the exact session owner and preserves conflict details', async (t) => {
