@@ -3,6 +3,7 @@ import { setImmediate as nextTick } from 'node:timers/promises'
 import { SESSION_RESUME_METHODS } from './routes.mjs'
 
 const PAGE_SIZE = 100
+const FULL_HISTORY_BYTES = 6 * 1024 * 1024
 const MAX_PAGES = 512
 const REPLAY_LIMIT = 512
 const TOOL_TEXT_LIMIT = 8_192
@@ -10,6 +11,7 @@ const TOOL_SOURCE_SEQ = Symbol('tool source sequence')
 const EXECUTION_GENERATION = 1
 const RECEIPT_LIMIT = 4096
 const ARCHIVE_FIELDS = new Set(['archived', 'profile', 'request_id', 'expected_revision', 'expected_generation'])
+const BRANCH_FIELDS = new Set(['title', 'through_message_id'])
 
 function failure(message, status = 400, rpcCode = -32602) {
   return Object.assign(new Error(message), { status, rpcCode })
@@ -446,6 +448,102 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     return { type: 'exec', output: result.text ?? '' }
   }
 
+  async function verifyBranchMessage(sessionId, atSeq, cursor, signal) {
+    const missing = () => failure('The branch message is not part of this conversation', 409, -32000)
+    if (atSeq > cursor) throw missing()
+    const page = await call('events', { address: address(sessionId), throughSeq: atSeq, beforeSeq: atSeq + 1, maxMessages: 1 }, signal)
+    const last = page.records.at(-1)
+    const [row] = last?.event.seq === atSeq ? historyRows([last], sessionId) : []
+    if (!row || !['user', 'assistant'].includes(row.role) || !row.content.trim()) throw missing()
+  }
+
+  async function branchMutation(args) {
+    const { params, device, profile, signal } = args
+    if (device.approvals !== true) throw failure('This device cannot execute this DSH command', 403, -32003)
+    const sessionId = requiredString(params.session_id, 'session_id')
+    const requestId = requiredString(params.request_id, 'request_id')
+    if (params.expected_generation !== EXECUTION_GENERATION) {
+      throw Object.assign(failure('Execution generation changed', 409, -32000), { rpcReason: 'stale_generation' })
+    }
+    if (!Number.isSafeInteger(params.expected_revision) || params.expected_revision < 0) throw failure('Invalid expected revision')
+    const payload = params.payload
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || Object.keys(payload).some(key => !BRANCH_FIELDS.has(key))) throw failure('Invalid branch payload')
+    const { title: requestedTitle, through_message_id: rowId } = payload
+    if (requestedTitle != null && (typeof requestedTitle !== 'string' || requestedTitle.length > 1024)) throw failure('Invalid branch title')
+    if (rowId != null && (!Number.isSafeInteger(rowId) || rowId < 1)) throw failure('Invalid branch message boundary')
+    const title = requestedTitle?.trim()
+    const source = await find(sessionId, args)
+    const key = hash(['branch', profile, sessionId, device.id, requestId])
+    const fingerprint = JSON.stringify([title || null, rowId ?? null])
+    let record = mutations.get(key)
+    if (record) {
+      if (record.fingerprint !== fingerprint) throw failure('Branch request ID was reused with different parameters', 409)
+      if (record.promise) {
+        const receipt = await record.promise
+        await authorize(receipt.branched_session_id, args)
+        return receipt
+      }
+    } else {
+      reserveReceipt(mutations)
+      record = { fingerprint }
+      mutations.set(key, record)
+    }
+    const operation = async () => {
+      if (!record.childId) {
+        const before = await call('state', { sessionId }, signal)
+        if (before.running || before.queue?.length || before.pendingInput?.length) {
+          throw Object.assign(failure('Stop the current turn before branching this chat', 409, -32000), { rpcReason: 'session_busy' })
+        }
+        if (params.expected_revision > before.cursor + 1 || rowId == null && params.expected_revision !== before.cursor + 1) {
+          throw Object.assign(failure('Session revision changed', 409, -32000), { rpcReason: 'revision_conflict' })
+        }
+        const atSeq = rowId == null ? undefined : rowId - 1
+        if (atSeq !== undefined) await verifyBranchMessage(sessionId, atSeq, before.cursor, signal)
+        if (typeof dsh.forkSession !== 'function') throw failure('Session branching is unavailable on this backend', 501, -32601)
+        if (restricted(args)) await authorize(sessionId, args)
+        try {
+          record.childId = await dsh.forkSession(sessionId, atSeq, signal)
+        } catch (error) {
+          if (error?.code === 'session/not-found') throw failure('Session not found', 404, -32004)
+          if (error?.code === 'session/fork-unavailable') throw failure('This conversation has no branch point at the requested position', 409, -32000)
+          const { sessionId: childId, workspaceId } = error?.details ?? {}
+          if (error?.code !== 'session/workspace-attach-failed' || !childId || !workspaceId) throw error
+          // DSH has already created the child. Keep its identity for recovery.
+          record.childId = childId
+          record.workspaceId = workspaceId
+        }
+        const sourceTitle = source.projections?.values?.title ?? source.title
+        record.title = title || (sourceTitle ? `Branch of ${sourceTitle}` : 'Branched chat')
+      }
+      if (record.workspaceId) {
+        if (!dsh.ensureWorkspaceMembership || restricted(args) && !args.device.workspaceIds.includes(record.workspaceId)) {
+          throw failure('Could not attach the branch to an authorized workspace', 409, -32000)
+        }
+        await dsh.ensureWorkspaceMembership({ workspaceId: record.workspaceId, sessionId: record.childId, sourceSessionId: sessionId }, signal)
+        record.workspaceId = undefined
+      }
+      await authorize(record.childId, args)
+      if (record.title) {
+        await call('rename', { sessionId: record.childId, title: record.title }, signal)
+        record.title = undefined
+      }
+      const after = await call('state', { sessionId }, signal)
+      return {
+        session_id: sessionId, operation: 'branch', request_id: requestId,
+        revision: after.cursor + 1, execution_generation: EXECUTION_GENERATION,
+        branched_session_id: record.childId,
+      }
+    }
+    record.promise = operation()
+    record.promise.then(() => { record.settled = true }, () => {
+      if (mutations.get(key) !== record) return
+      if (record.childId) record.promise = undefined
+      else mutations.delete(key)
+    })
+    return record.promise
+  }
+
   async function compactMutation(args) {
     const { params, device, profile, signal } = args
     if (device.approvals !== true) throw failure('This device cannot execute this DSH command', 403, -32003)
@@ -528,6 +626,20 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
       if (record) applyToolCall(row, record.event)
     }
     return rows
+  }
+
+  async function fullSnapshotMessages(sessionId, signal, snapshot, byteLimit) {
+    const seen = new Set()
+    const pages = []
+    let bytes = 0
+    for await (const page of historyPages(sessionId, signal, PAGE_SIZE, snapshot)) {
+      const rows = historyRows(page.records, sessionId, seen)
+      const messages = canonicalMessages(await fillToolCalls(rows, sessionId, signal))
+      bytes += Buffer.byteLength(JSON.stringify(messages))
+      if (bytes > byteLimit) throw failure('Conversation history is too large for this client to load in one snapshot', 413, -32000)
+      pages.push(messages)
+    }
+    return pages.reverse().flat()
   }
 
   async function messageWindow(sessionId, signal, { limit, offset, order }) {
@@ -940,10 +1052,17 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
       subscription.cursor = snapshot.cursor
       subscription.todoState = todoState(sessionId, snapshot.projections?.values?.todos, snapshot.cursor)
       const rows = historyRows(snapshot.records, sessionId)
-      // The authority bridge always parses `messages` (yp0.c/ari.r). Its lazy
-      // resume sets omit_messages=false; explicit omission and deferred reads
-      // still use the same canonical envelope and the APK's REST history path.
-      const messages = omitted ? [] : canonicalMessages(await fillToolCalls(rows.slice(-PAGE_SIZE), sessionId, subscription.signal))
+      // Hermes explicitly disables both flags when converting a branch's absolute
+      // REST message ordinal into a canonical row ID. A partial window can select
+      // the wrong row, so this mode needs a complete snapshot or an error.
+      const fullHistory = params.omit_messages === false && params.defer_history === false
+      let messages = []
+      if (fullHistory) {
+        const byteLimit = params.display_projection === true ? FULL_HISTORY_BYTES / 2 : FULL_HISTORY_BYTES
+        messages = await fullSnapshotMessages(sessionId, subscription.signal, snapshot, byteLimit)
+      } else if (!omitted) {
+        messages = canonicalMessages(await fillToolCalls(rows.slice(-PAGE_SIZE), sessionId, subscription.signal))
+      }
       const running = await openingTurn(subscription, snapshot, state)
       const queue = state.cursor === snapshot.cursor ? state.queue ?? [] : []
       for (const item of queue) observeAdmission(subscription, item.rpcId, 'queued', snapshot.cursor)
@@ -968,7 +1087,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
       subscription.done = consume(subscription, iterator, snapshot, args.afterReply)
       // The APK uses prompts to restore its authority request IDs after resuming.
       const prompts = interactions?.pending(subscription.interactionArgs, true) ?? []
-      const message_count = Math.max(rows.length + Number(snapshot.hasMore), summary.messageCount ?? 0)
+      const message_count = fullHistory ? messages.length : Math.max(rows.length + Number(snapshot.hasMore), summary.messageCount ?? 0)
       // `messages` is mandatory in CanonicalSnapshot; `display_messages` is
       // optional and the legacy authority normalization reads only `messages`.
       return { session_id: sessionId, stored_session_id: sessionId, messages,
@@ -1208,6 +1327,7 @@ export function createConversations({ dsh, workspace, logger, interactions }) {
     const { method, params, profile, signal, connection } = args
     if (['commands.catalog', 'complete.slash', 'command.dispatch', 'slash.exec', 'session.compress'].includes(method)) return slashCommand(args)
     if (method === 'session.mutate' && params.operation === 'compress') return compactMutation(args)
+    if (method === 'session.mutate' && params.operation === 'branch') return branchMutation(args)
     if (method === 'session.create') return create(args)
     // Hermes delegation is a separate profile-level service. This adapter has
     // no Hermes-managed delegates, and native DSH subagents have their own API.

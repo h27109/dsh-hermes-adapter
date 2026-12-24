@@ -3,6 +3,7 @@ import { createServer, STATUS_CODES } from 'node:http'
 import { WebSocket, WebSocketServer } from 'ws'
 import { isForwardedDeviceId } from './devices.mjs'
 import { matchesNetworkOrigin, resolveNetwork } from './network.mjs'
+import { SESSION_CONFLICT_REASONS } from './routes.mjs'
 
 const BODY_LIMIT = 1024 * 1024
 const FRAME_LIMIT = 1024 * 1024
@@ -360,7 +361,8 @@ export async function startHermesServer({
       emit(event) { send({ jsonrpc: '2.0', method: 'event', params: event }) },
     }
     const reply = (id, result, onSent) => send({ jsonrpc: '2.0', id, result }, onSent)
-    const fail = (id, code, message, onSent) => send({ jsonrpc: '2.0', id, error: { code, message } }, onSent)
+    const fail = (id, code, message, onSent, reason) => send({ jsonrpc: '2.0', id,
+      error: { code, message, ...(SESSION_CONFLICT_REASONS.has(reason) ? { data: { reason } } : {}) } }, onSent)
 
     async function invoke(method, params, afterReply) {
       if (method === 'ping' || method === 'gateway.ping') return { pong: true }
@@ -419,7 +421,7 @@ export async function startHermesServer({
         const code = Number.isInteger(error?.rpcCode) ? error.rpcCode : -32603
         if (code === -32603) warn('Hermes RPC request failed')
         const message = code !== -32603 && typeof error?.message === 'string' ? error.message : 'Internal error'
-        if (fail(id, code, message, settleReply)) await afterReply
+        if (fail(id, code, message, settleReply, error?.rpcReason)) await afterReply
       } finally {
         pendingReplies.delete(settleReply)
         settleReply()

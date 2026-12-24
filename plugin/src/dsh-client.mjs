@@ -646,11 +646,12 @@ export function createDshClient({ ctx, logger }) {
     })
     client.sessionInWorkspaces = (sessionId, workspaceIds) =>
       workspaceIds.some(workspaceId => workspaceRegistry.get(workspaceId)?.sessionIds.includes(sessionId))
-    client.ensureWorkspaceMembership = async ({ workspaceId, sessionId, cwd }, signal) => {
+    client.ensureWorkspaceMembership = async ({ workspaceId, sessionId, cwd, sourceSessionId }, signal) => {
       const operation = operationSignal(signal)
       checkSignal(operation)
       const workspace = workspaceRegistry.get(workspaceId)
-      if (!workspace || workspace.path !== cwd) throw failure('workspace/not-found', 'The requested DSH workspace is unavailable')
+      const matches = sourceSessionId === undefined ? workspace?.path === cwd : workspace?.sessionIds.includes(sourceSessionId)
+      if (!workspace || !matches) throw failure('workspace/not-found', 'The requested DSH workspace is unavailable')
       if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
       checkSignal(operation)
       if (workspaceRegistry.get(workspaceId) !== workspace || !workspace.sessionIds.includes(sessionId)) {
@@ -723,6 +724,21 @@ export function createDshClient({ ctx, logger }) {
         const operation = operationSignal(signal)
         return workingDirectory.set(await resolveAgent(sessionId, operation), path, operation)
       }
+    }
+  }
+  if (typeof controller?.fork === 'function') {
+    client.forkSession = async (sessionId, atSeq, signal) => {
+      if (typeof sessionId !== 'string' || !sessionId || atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) {
+        throw new TypeError('DSH branch requires a session ID and a non-negative event boundary')
+      }
+      const operation = operationSignal(signal)
+      checkSignal(operation)
+      const request = { sessionId, ...(atSeq === undefined ? {} : { atSeq }) }
+      const result = await controller.fork(request)
+      if (!record(result) || typeof result.sessionId !== 'string' || !result.sessionId) {
+        throw failure('dsh/protocol', 'DSH branch did not return a SessionId')
+      }
+      return result.sessionId
     }
   }
   return client

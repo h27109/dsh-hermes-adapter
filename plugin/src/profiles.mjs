@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket from 'ws'
-import { SESSION_ATTACH_METHODS } from './routes.mjs'
+import { SESSION_ATTACH_METHODS, SESSION_CONFLICT_REASONS } from './routes.mjs'
 
 const PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const PUBLIC_ID = /^~([a-z0-9][a-z0-9_-]{0,63})~([A-Za-z0-9_-]+)$/
@@ -495,7 +495,10 @@ function makeSocket({ profile, connection, device, signal, resolveCredential, lo
         if (result.error.code === -32601) return undefined
         if (result.error.code === -32003) throw forbidden()
         const code = Number.isSafeInteger(result.error.code) ? result.error.code : -32053
-        throw routeError('Profile backend rejected the request', 502, code)
+        const error = routeError('Profile backend rejected the request', 502, code)
+        const reason = result.error.data?.reason
+        if (SESSION_CONFLICT_REASONS.has(reason)) error.rpcReason = reason
+        throw error
       }
       return result.result
     } finally {
@@ -793,7 +796,7 @@ export function createProfileRouter({ profiles: entries, defaultProfile, local, 
       signal.throwIfAborted()
       return { profiles: rows }
     }
-    if (method === 'session.mutate' && !['compress', 'model'].includes(args.params?.operation)) return undefined
+    if (method === 'session.mutate' && !['compress', 'model', 'branch'].includes(args.params?.operation)) return undefined
     if (method === 'config.get' && args.params?.key !== 'reasoning') return undefined
     if (method === 'config.set' && !['model', 'reasoning'].includes(args.params?.key)) return undefined
     if ((interaction(method) || method === 'session.mutate' || method === 'config.set') && device.approvals !== true) throw forbidden()

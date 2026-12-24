@@ -393,6 +393,24 @@ test('cwd is an optional Host seam and changes the resolved Agent directory', as
   assert.equal(createDshClient({ ctx: {} }).setCwd, undefined)
 })
 
+test('trusted Host branch uses the native Session controller and validates the event boundary', async t => {
+  const calls = []
+  const { client, exchanges } = await fixture(t, { services: {
+    sessionController: {
+      async fork(request) {
+        calls.push(request)
+        return { sessionId: 'session-child' }
+      },
+    },
+  } })
+  assert.equal(await client.forkSession(address.sessionId, 4), 'session-child')
+  assert.deepEqual(calls, [{ sessionId: address.sessionId, atSeq: 4 }])
+  await assert.rejects(client.forkSession('', 4), TypeError)
+  await assert.rejects(client.forkSession(address.sessionId, -1), TypeError)
+  assert.equal(exchanges.length, 0)
+  assert.equal(createDshClient({ ctx: {} }).forkSession, undefined)
+})
+
 test('native model selection keeps Session and profile default mutations separate', async t => {
   const calls = []
   const selection = { provider: 'configured', model: 'model-a', reasoningEffort: 'high' }

@@ -65,7 +65,10 @@ function representativeLocal(calls) {
         case 'process.list': return { processes: [{ session_id: 'bash-one', command: 'npm test', status: 'exited' }] }
         case 'session.usage': return { input: 20, output: 10, total: 30, credits_lines: [] }
         case 'session.stats': return { input_tokens: 20, output_tokens: 10, total_tokens: 30, credits_lines: [] }
-        case 'session.mutate': return { status: 'ok', session_id: args.params.session_id, target_session_id: args.params.session_id, request_id: args.params.request_id, revision: 12, execution_generation: 1, compressed: true }
+        case 'session.mutate': return args.params.operation === 'branch'
+          ? { session_id: args.params.session_id, operation: 'branch', request_id: args.params.request_id,
+            revision: 12, execution_generation: 1, branched_session_id: 'branch-child' }
+          : { status: 'ok', session_id: args.params.session_id, target_session_id: args.params.session_id, request_id: args.params.request_id, revision: 12, execution_generation: 1, compressed: true }
         case 'rollback.list': return { enabled: false, checkpoints: [] }
         case 'delegation.status': return { active: [], paused: [], max_spawn_depth: 0, max_concurrent_children: 0 }
         case 'session.control.read': return { control: { goal: null, loop: null, heartbeat: null, revision: '0', updated_at: 0 } }
@@ -344,6 +347,13 @@ test('routes two authorized loopback peers independently and verifies session, p
   assert.equal((await call('request.answer', { id:clarifyId, result:{ answer:'Choose' } })).status, 'ok')
   assert.equal(personal.calls.at(-1).params.id, 'clarify-id')
   await assert.rejects(call('request.answer', { id:clarifyId, profile:'lab', result:{ answer:'Choose' } }), { status: 403 })
+  const branch = { session_id: privateId, request_id: 'branch-1', operation: 'branch', expected_revision: 12,
+    expected_generation: 1, payload: { title: 'Branch', through_message_id: 4 } }
+  const branchResult = await call('session.mutate', branch)
+  assert.equal(branchResult.session_id, privateId)
+  assert.match(branchResult.branched_session_id, /^~personal~/)
+  assert.deepEqual(personal.calls.at(-1).params, { ...branch, session_id: 'shared-id', profile: 'personal' })
+  await assert.rejects(call('session.mutate', { ...branch, profile: 'lab' }), { status: 403 })
   const compact = { session_id:privateId, request_id:'compact-1', operation:'compress', expected_revision:10, expected_generation:1, payload:{} }
   assert.deepEqual(await call('session.mutate',compact), {status:'ok',session_id:privateId,target_session_id:privateId,request_id:'compact-1',revision:12,execution_generation:1,compressed:true})
   assert.equal(personal.calls.at(-1).params.session_id,'shared-id')

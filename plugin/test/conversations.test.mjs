@@ -845,6 +845,135 @@ test('authority session.mutate compress executes the native compact command once
   } finally { await f.adapter.close() }
 })
 
+test('authority session.mutate branch forks the requested message prefix and returns a child receipt', async () => {
+  const f = fixture()
+  const originalCall = f.dsh.call
+  const forks = []
+  f.dsh.forkSession = async (sessionId, atSeq) => {
+    forks.push([sessionId, atSeq])
+    return 'branch-child'
+  }
+  f.dsh.call = async (namespace, method, args, signal) => {
+    if (namespace === 'session' && method === 'rename' && args.request.sessionId === 'branch-child') {
+      f.calls.push([method, args])
+      return { title: args.request.title, seq: 5 }
+    }
+    return originalCall(namespace, method, args, signal)
+  }
+  f.request.device.approvals = true
+  const params = { session_id: 'web-id', request_id: 'branch-1', expected_revision: 5,
+    expected_generation: 1, operation: 'branch', payload: { title: 'Focused branch', through_message_id: 4 } }
+  try {
+    const result = await f.rpc('session.mutate', params)
+    assert.deepEqual(forks, [['web-id', 3]])
+    assert.deepEqual(result, {
+      session_id: 'web-id', operation: 'branch', request_id: 'branch-1', revision: 5,
+      execution_generation: 1, branched_session_id: 'branch-child',
+    })
+    assert.deepEqual(await f.rpc('session.mutate', params), result)
+    assert.equal(forks.length, 1)
+    await assert.rejects(f.rpc('session.mutate', { ...params, payload: { title: 'Other branch', through_message_id: 4 } }), { status: 409 })
+    assert.deepEqual(f.calls.filter(([method]) => method === 'rename'), [
+      ['rename', { request: { sessionId: 'branch-child', title: 'Focused branch' } }],
+    ])
+  } finally { await f.adapter.close() }
+})
+
+test('Android can resolve an old branch ordinal against the same history order as REST', async () => {
+  const history = Array.from({ length: 120 }, (_, index) => assistant(index + 5, `reply ${index}`))
+  const f = fixture(history)
+  f.request.device.approvals = true
+  const forks = []
+  f.dsh.forkSession = async (sessionId, atSeq) => {
+    forks.push([sessionId, atSeq])
+    return 'old-branch'
+  }
+  try {
+    const rest = await f.http('/api/sessions/web-id/messages', { limit: '200', order: 'oldest' })
+    const selectedPosition = rest.messages.findIndex(row => row.content === 'Web response')
+    assert.equal(selectedPosition, 1)
+    const snapshot = await f.rpc('session.resume', { session_id: 'web-id', omit_messages: false, defer_history: false })
+    assert.deepEqual(snapshot.messages.map(row => row.row_id), rest.messages.map(row => row.id))
+    const selected = snapshot.messages[selectedPosition]
+    assert.equal(selected.text, 'Web response')
+    await f.rpc('session.mutate', { session_id: 'web-id', request_id: 'long-branch', operation: 'branch',
+      expected_revision: snapshot.revision, expected_generation: snapshot.execution_generation,
+      payload: { through_message_id: selected.row_id } })
+    assert.deepEqual(forks, [['web-id', 3]])
+  } finally { await f.adapter.close() }
+})
+
+test('branch retry after the child is created does not fork a second child', async () => {
+  const f = fixture()
+  f.request.device.approvals = true
+  const originalCall = f.dsh.call
+  let forks = 0
+  let failAfterFork = false
+  f.dsh.forkSession = async () => {
+    forks++
+    failAfterFork = true
+    return 'branch-child'
+  }
+  f.dsh.call = async (namespace, method, args, signal) => {
+    if (namespace === 'session' && method === 'state' && failAfterFork) {
+      failAfterFork = false
+      throw Error('post-branch observation unavailable')
+    }
+    return originalCall(namespace, method, args, signal)
+  }
+  const params = { session_id: 'web-id', request_id: 'branch-retry', expected_revision: 5,
+    expected_generation: 1, operation: 'branch', payload: { through_message_id: 4 } }
+  try {
+    await assert.rejects(f.rpc('session.mutate', params), /post-branch observation unavailable/)
+    const result = await f.rpc('session.mutate', params)
+    assert.equal(result.branched_session_id, 'branch-child')
+    assert.equal(forks, 1)
+  } finally { await f.adapter.close() }
+})
+
+test('branch repairs a partial workspace bind before exposing the child to a scoped device', async () => {
+  const f = fixture()
+  f.request.device.approvals = true
+  f.request.device.workspaceIds = ['workspace-a']
+  let attached = false
+  let forks = 0
+  f.workspace.authorizeSession = async id => id === 'web-id' || id === 'branch-child' && attached
+  f.dsh.forkSession = async () => {
+    forks++
+    throw Object.assign(new Error('Binding failed'), { code: 'session/workspace-attach-failed',
+      details: { sessionId: 'branch-child', workspaceId: 'workspace-a' } })
+  }
+  f.dsh.ensureWorkspaceMembership = async request => {
+    assert.deepEqual(request, { workspaceId: 'workspace-a', sessionId: 'branch-child', sourceSessionId: 'web-id' })
+    attached = true
+  }
+  const params = { session_id: 'web-id', request_id: 'branch-scoped', expected_revision: 5,
+    expected_generation: 1, operation: 'branch', payload: {} }
+  try {
+    assert.equal((await f.rpc('session.mutate', params)).branched_session_id, 'branch-child')
+    assert.equal(forks, 1)
+    attached = false
+    await assert.rejects(f.rpc('session.mutate', params), { status: 404 })
+    assert.equal(forks, 1)
+  } finally { await f.adapter.close() }
+})
+
+test('branch rejects an active source and never silently widens an explicit boundary', async () => {
+  const f = fixture()
+  f.request.device.approvals = true
+  f.dsh.forkSession = async () => { assert.fail('Branch must reject before forking') }
+  const params = { session_id: 'web-id', request_id: 'branch-busy', expected_revision: 5,
+    expected_generation: 1, operation: 'branch', payload: { through_message_id: 5 } }
+  try {
+    f.advanceOpening([event(5, 'turn/start', { turn: 2 })])
+    await assert.rejects(f.rpc('session.mutate', params), { status: 409, message: /Stop the current turn/ })
+    f.advanceOpening([event(6, 'turn/end', { turn: 2, reason: { kind: 'completed' } })])
+    await assert.rejects(f.rpc('session.mutate', { ...params, request_id: 'branch-invalid', payload: { through_message_id: 99 } }), { status: 409 })
+    await assert.rejects(f.rpc('session.mutate', { ...params, request_id: 'branch-context', payload: { through_message_id: 3 } }), { status: 409 })
+    await assert.rejects(f.rpc('session.mutate', { ...params, request_id: 'branch-stale', payload: {} }), { status: 409, rpcReason: 'revision_conflict' })
+  } finally { await f.adapter.close() }
+})
+
 test('compact retry after the post-command state read fails does not execute it again', async () => {
   const f = fixture()
   f.request.device.approvals = true
